@@ -162,10 +162,9 @@ a:focus-visible, button:focus-visible {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  padding: 4px 0 24px;
+  padding: 4px 0 64px;
 }
 .hub-shell .site-header { min-height: 76px; }
-.hub-shell footer { padding-bottom: 24px; }
 .hub > h1 { margin-bottom: 24px; }
 h1 {
   margin: 0 0 48px;
@@ -328,16 +327,32 @@ h2 {
 .game-choice:hover .button-shine { background: var(--game-shine-hover); }
 .game-choice:active .play-button { box-shadow: inset 3px 3px 0 var(--game-button-shadow-hover); }
 .game-choice:active .button-shine { visibility: hidden; }
-footer { padding: 20px 0 34px; text-align: center; color: var(--hub-muted); }
-.creator { position: relative; display: inline-block; text-decoration: none; font-size: 14px; font-weight: 700; line-height: 1.1; letter-spacing: .22em; text-indent: .22em; text-transform: uppercase; }
-.creator:hover, .creator:focus-visible { color: var(--hub-accent); }
-.sparkle { position: absolute; color: var(--hub-accent); opacity: 0; pointer-events: none; line-height: 1; letter-spacing: 0; text-indent: 0; }
-.sparkle-one { top: -8px; left: -5px; font-size: 12px; }
-.sparkle-two { bottom: -8px; left: 43%; font-size: 8px; animation-delay: 240ms !important; }
-.sparkle-three { top: -8px; left: 71%; font-size: 10px; animation-delay: 480ms !important; }
-.sparkle-four { top: 3px; right: -7px; font-size: 9px; animation-delay: 720ms !important; }
-.creator:hover .sparkle, .creator:focus-visible .sparkle { animation: twinkle 1400ms ease-in-out infinite; }
-@keyframes twinkle { 0%, 100% { opacity: 0; transform: scale(.5) rotate(-15deg); } 50% { opacity: 1; transform: scale(1) rotate(10deg); } }
+.artist-signature-link {
+  position: fixed;
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  right: calc(16px + env(safe-area-inset-right, 0px));
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+  color: var(--hub-accent);
+  text-decoration: none;
+  transition: color 0.15s ease;
+}
+.artist-signature-link:is(:hover, :focus-visible) { color: var(--hub-text); }
+.artist-signature-link * { transition: none; }
+.artist-signature-link:focus-visible {
+  outline: 2px solid var(--hub-focus);
+  outline-offset: 3px;
+}
+.artist-signature-link svg {
+  height: 34px;
+  width: auto;
+  display: block;
+}
 .account-page { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 45px 0 85px; }
 .account-page h1 { margin-bottom: 38px; }
 .account-actions { display: flex; flex-direction: column; align-items: center; gap: 16px; }
@@ -385,7 +400,7 @@ footer { padding: 20px 0 34px; text-align: center; color: var(--hub-muted); }
   .site-shell { width: min(100% - 36px, 420px); }
   .hub-shell { width: min(100% - 36px, 580px); }
   .site-header { min-height: 76px; }
-  .hub { padding: 12px 0 24px; }
+  .hub { padding: 12px 0 64px; }
   h1 { margin-bottom: 34px; font-size: 46px; letter-spacing: 10px; text-indent: 10px; }
   .games { gap: 14px; }
   .game-choice { min-height: 212px; padding: 14px 12px 18px; gap: 12px; border-radius: 18px; }
@@ -393,7 +408,6 @@ footer { padding: 20px 0 34px; text-align: center; color: var(--hub-muted); }
   .game-logo { width: 124px; height: 124px; max-width: 100%; }
   .game-choice h2 { font-size: clamp(20px, 6.15vw, 36px); letter-spacing: 3px; text-indent: 3px; }
   .game-hearts h2 { letter-spacing: 4px; text-indent: 4px; }
-  footer { padding-bottom: 28px; }
   .theme-toggle { min-height: 44px; width: 30px; }
   .nav-account { min-height: 44px; }
   .account-page { padding: 40px 0 70px; }
@@ -405,7 +419,6 @@ footer { padding: 20px 0 34px; text-align: center; color: var(--hub-muted); }
   .theme-icon.is-bouncing { animation: none; }
   .game-choice { transition: none; }
   .game-choice:hover, .game-choice:active { transform: none; }
-  .creator:hover .sparkle, .creator:focus-visible .sparkle { animation: none; opacity: 1; }
 }
 
 .game-golf {
