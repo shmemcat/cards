@@ -24,6 +24,14 @@ class AccountSession(db.Model):
     expires_at = db.Column(db.DateTime, nullable=False, index=True)
 
 
+SIGNED_IN_SESSION_DAYS = 400
+SIGNED_IN_SESSION_TTL = timedelta(days=SIGNED_IN_SESSION_DAYS)
+SIGNED_IN_COOKIE_MAX_AGE = SIGNED_IN_SESSION_DAYS * 24 * 3600
+ANONYMOUS_SESSION_TTL = timedelta(minutes=30)
+ANONYMOUS_COOKIE_MAX_AGE = 1800
+SESSION_REFRESH_INTERVAL = timedelta(days=1)
+
+
 def fingerprint(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -60,11 +68,7 @@ def current_session():
             row.credential_hash or "", fingerprint(user.password_hash)
         )
     )
-    if (
-        row.expires_at <= now
-        or row.last_seen_at < now - timedelta(hours=12)
-        or invalid_user
-    ):
+    if row.expires_at <= now or invalid_user:
         db.session.delete(row)
         db.session.commit()
         return None
@@ -129,7 +133,7 @@ def new_session(user=None):
         credential_hash=fingerprint(user.password_hash) if user else None,
         created_at=now,
         last_seen_at=now,
-        expires_at=now + (timedelta(days=7) if user else timedelta(minutes=30)),
+        expires_at=now + (SIGNED_IN_SESSION_TTL if user else ANONYMOUS_SESSION_TTL),
     )
     db.session.add(row)
     db.session.commit()
@@ -142,6 +146,12 @@ def session_response(rotate=False, user=None):
     raw = None
     if row is None:
         row, raw = new_session(user)
+    elif row.user_id:
+        now = datetime.utcnow()
+        if row.expires_at < now + SIGNED_IN_SESSION_TTL - SESSION_REFRESH_INTERVAL:
+            row.expires_at = now + SIGNED_IN_SESSION_TTL
+            db.session.commit()
+            raw = request.cookies.get(cookie_name(), "")
     user = db.session.get(User, row.user_id) if row.user_id else None
     data = user.to_dict() if user else None
     if data:
@@ -155,7 +165,7 @@ def session_response(rotate=False, user=None):
             secure=current_app.config["CARDS_COOKIE_SECURE"],
             samesite="Lax",
             path="/",
-            max_age=7 * 24 * 3600 if user else 1800,
+            max_age=SIGNED_IN_COOKIE_MAX_AGE if user else ANONYMOUS_COOKIE_MAX_AGE,
         )
     response.headers["Cache-Control"] = "no-store"
     response.headers["Vary"] = "Cookie"

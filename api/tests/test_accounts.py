@@ -132,19 +132,37 @@ def test_email_change_revokes_sessions_and_old_recovery_links(client, app, user)
     )
 
 
-@pytest.mark.parametrize("kind", ["expired", "inactive", "password-changed"])
+@pytest.mark.parametrize("kind", ["expired", "password-changed"])
 def test_session_revocation(client, app, user, kind):
     sign_in(client)
     with app.app_context():
         row = AccountSession.query.filter_by(user_id=user).one()
         if kind == "expired":
             row.expires_at = datetime.utcnow() - timedelta(seconds=1)
-        elif kind == "inactive":
-            row.last_seen_at = datetime.utcnow() - timedelta(hours=13)
         else:
             row.credential_hash = "invalidated"
         db.session.commit()
     assert client.get("/account/session").json["user"] is None
+
+
+def test_signed_in_session_survives_inactivity_and_slides_expiry(client, app, user):
+    login = sign_in(client)
+    assert f"Max-Age={400 * 24 * 3600}" in login.headers["Set-Cookie"]
+    with app.app_context():
+        row = AccountSession.query.filter_by(user_id=user).one()
+        assert row.expires_at > datetime.utcnow() + timedelta(days=399)
+        row.last_seen_at = datetime.utcnow() - timedelta(days=30)
+        row.expires_at = datetime.utcnow() + timedelta(days=370)
+        db.session.commit()
+    refreshed = client.get("/account/session")
+    assert refreshed.json["user"]["id"] == str(user)
+    assert f"Max-Age={400 * 24 * 3600}" in refreshed.headers["Set-Cookie"]
+    with app.app_context():
+        row = AccountSession.query.filter_by(user_id=user).one()
+        assert row.expires_at > datetime.utcnow() + timedelta(days=399)
+    immediate = client.get("/account/session")
+    assert immediate.json["user"]["id"] == str(user)
+    assert "Set-Cookie" not in immediate.headers
 
 
 def test_private_api_is_scoped_and_returns_no_account_secrets(client, user):
