@@ -162,9 +162,10 @@ a:focus-visible, button:focus-visible {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  padding: 4px 0 64px;
+  padding: 4px 0 24px;
 }
 .hub-shell .site-header { min-height: 76px; }
+.hub-shell footer { padding-bottom: 16px; }
 .hub > h1 { margin-bottom: 24px; }
 h1 {
   margin: 0 0 48px;
@@ -327,12 +328,13 @@ h2 {
 .game-choice:hover .button-shine { background: var(--game-shine-hover); }
 .game-choice:active .play-button { box-shadow: inset 3px 3px 0 var(--game-button-shadow-hover); }
 .game-choice:active .button-shine { visibility: hidden; }
-.artist-signature-link {
-  position: fixed;
-  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
-  right: calc(16px + env(safe-area-inset-right, 0px));
-  z-index: 2;
+footer {
+  padding: 8px 0 24px;
   display: flex;
+  justify-content: center;
+}
+.artist-signature-link {
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 48px;
@@ -400,7 +402,7 @@ h2 {
   .site-shell { width: min(100% - 36px, 420px); }
   .hub-shell { width: min(100% - 36px, 580px); }
   .site-header { min-height: 76px; }
-  .hub { padding: 12px 0 64px; }
+  .hub { padding: 12px 0 24px; }
   h1 { margin-bottom: 34px; font-size: 46px; letter-spacing: 10px; text-indent: 10px; }
   .games { gap: 14px; }
   .game-choice { min-height: 212px; padding: 14px 12px 18px; gap: 12px; border-radius: 18px; }
@@ -408,6 +410,7 @@ h2 {
   .game-logo { width: 124px; height: 124px; max-width: 100%; }
   .game-choice h2 { font-size: clamp(20px, 6.15vw, 36px); letter-spacing: 3px; text-indent: 3px; }
   .game-hearts h2 { letter-spacing: 4px; text-indent: 4px; }
+  footer { padding-bottom: 20px; }
   .theme-toggle { min-height: 44px; width: 30px; }
   .nav-account { min-height: 44px; }
   .account-page { padding: 40px 0 70px; }
