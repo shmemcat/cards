@@ -6,7 +6,7 @@ import { stat } from 'node:fs/promises';
 import { dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { localMail } from './local-mail.mjs';
-import { apiDestination as routeApi } from './api-destination.mjs';
+import { apiDestination as routeApi, proxyTimeout } from './api-destination.mjs';
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const built = process.argv.includes('--dist');
@@ -75,7 +75,7 @@ const server = createServer(async (req, res) => {
   if (destination) {
     const headers = { ...req.headers, host: destination.host };
     delete headers.connection;
-    const timeout = destination.pathname.endsWith('/socket.io/') ? 120000 : 15000;
+    const timeout = proxyTimeout(destination.pathname);
     const upstream = (destination.protocol === 'https:' ? httpsRequest : httpRequest)(destination, { method: req.method, headers, timeout }, response => {
       const responseHeaders = { ...response.headers, 'cache-control': 'no-store' };
       delete responseHeaders.connection;

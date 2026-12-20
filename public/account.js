@@ -47,7 +47,7 @@ function showDeleteDialog() {
   const dialog = document.createElement('dialog');
   dialog.className = 'account-delete-dialog';
   dialog.setAttribute('aria-labelledby', 'delete-title');
-  dialog.innerHTML = '<h2 id="delete-title">Delete Account</h2><p>Are you sure? This deletes your shared account and saved user data across Cards, Hearts, and Euchre. This cannot be undone.</p><div class="account-actions"><button type="button" class="account-button account-button-danger" id="delete-yes">Yes</button><button type="button" class="account-button" id="delete-no">No</button></div>';
+  dialog.innerHTML = '<h2 id="delete-title">Delete Account</h2><p>Are you sure? This deletes your shared account and saved user data across Cards, Hearts, Euchre, Golf, and Hand &amp; Foot. This cannot be undone.</p><div class="account-actions"><button type="button" class="account-button account-button-danger" id="delete-yes">Yes</button><button type="button" class="account-button" id="delete-no">No</button></div>';
   document.body.append(dialog);
   dialog.addEventListener('close', () => dialog.remove());
   dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
@@ -125,11 +125,12 @@ function renderSignedIn() {
 }
 
 function render() {
-  const title = session?.user ? 'User' : 'Sign in';
+  const showingProfile = Boolean(session?.user && view !== 'reset' && view !== 'verify');
+  const title = showingProfile ? 'User' : 'Sign in';
   document.querySelector('#account h1').textContent = title;
   document.title = `${title} · Cards`;
   content.setAttribute('aria-busy', 'false');
-  if (session?.user && view !== 'reset' && view !== 'verify') {
+  if (showingProfile) {
     renderSignedIn();
     return;
   }
@@ -188,8 +189,19 @@ async function submit(event) {
       session = result;
       render();
     } else {
-      if (view === 'reset' || view === 'verify') { token = ''; view = 'login'; }
-      if (view === 'register') view = 'login';
+      const completed = view;
+      if (completed === 'reset') {
+        token = '';
+        view = 'login';
+        session = await getSession().catch(() => ({ user: null }));
+        paintAccount(session);
+        document.dispatchEvent(new CustomEvent('cards:session', { detail: session }));
+      } else if (completed === 'verify') {
+        token = '';
+        view = 'login';
+      } else if (completed === 'register') {
+        view = 'login';
+      }
       render();
       notice(result.message);
     }

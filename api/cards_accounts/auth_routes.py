@@ -65,7 +65,7 @@ def _validate_username(username: str) -> tuple[bool, str]:
     if not USERNAME_RE.match(username):
         return (
             False,
-            "Username must be 3â€“64 characters, letters, numbers, and underscores only",
+            "Username must be 3\u201364 characters, letters, numbers, and underscores only",
         )
     return True, ""
 
@@ -334,7 +334,6 @@ VALID_PROFILE_ICONS = {
     # Animals
     "alicorn",
     "badger-honey",
-    "bat",
     "bee",
     "bird",
     "bugs",
@@ -413,7 +412,6 @@ VALID_PROFILE_ICONS = {
     "pizza-slice",
     "cookie",
     "ice-cream",
-    "candy-cane",
     "lemon",
     "apple-whole",
     "pepper-hot",

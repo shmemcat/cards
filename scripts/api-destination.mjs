@@ -43,3 +43,7 @@ export function apiDestination(
   destination.search = incoming.search;
   return destination;
 }
+
+export function proxyTimeout(pathname) {
+  return /\/socket\.io\/?$/.test(pathname) ? 120000 : 15000;
+}

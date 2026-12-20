@@ -7,6 +7,22 @@ import { randomBytes } from 'node:crypto';
 import { startProcess, waitForService } from './service-process.mjs';
 
 export const root = resolve(import.meta.dirname, '..');
+export const splitProxyPorts = {
+  accounts: 5001,
+  hearts: 5001,
+  euchre: 5002,
+  golf: 5003,
+  handandfoot: 5104,
+};
+export function rewriteSplitProxy(template, roles, ports) {
+  let proxy = template;
+  for (const role of roles) {
+    const sourcePort = splitProxyPorts[role];
+    if (!sourcePort) throw new Error(`Unknown split proxy role: ${role}`);
+    proxy = proxy.replaceAll(`${role}:${sourcePort}`, `127.0.0.1:${ports[role]}`);
+  }
+  return proxy;
+}
 const baseRoles = ['accounts', 'hearts', 'euchre'];
 const paths = {
   accounts: resolve(root, 'api'),
@@ -175,12 +191,11 @@ export async function startNativeStack({
       await mkdir(resolve(settings.directory, 'temp'), { recursive: true });
       const prefix = settings.directory.replaceAll('\\', '/') + '/';
       const quote = (value) => resolve(value).replaceAll('\\', '/');
-      let proxy = await readFile(resolve(root, 'deploy/split/proxy.conf'), 'utf8');
-      for (const role of roles)
-        proxy = proxy.replaceAll(
-          role + ':' + (role === 'golf' ? 5003 : role === 'euchre' ? 5002 : 5001),
-          '127.0.0.1:' + settings.ports[role]
-        );
+      let proxy = rewriteSplitProxy(
+        await readFile(resolve(root, 'deploy/split/proxy.conf'), 'utf8'),
+        roles,
+        settings.ports
+      );
       proxy = proxy
         .replaceAll(
           '/etc/nginx/cards-api-proxy.conf',

@@ -437,3 +437,54 @@ def _set_current_user(identity):
 
     g.current_user = identity
     return identity
+
+
+def test_username_validation_error_uses_utf8_en_dash(client):
+    expected = "3\u201364"
+    legacy = client.post(
+        "/register",
+        json={"username": "a", "email": "short@example.test", "password": PASSWORD},
+    )
+    assert legacy.status_code == 400
+    assert expected in legacy.json["error"]
+    assert "â€“" not in legacy.json["error"]
+
+    shared = post(
+        client,
+        "register",
+        {"username": "a", "email": "short@example.test", "password": PASSWORD},
+    )
+    assert shared.status_code == 400
+    assert expected in shared.json["error"]
+    assert "â€“" not in shared.json["error"]
+
+
+def test_profile_icons_deduplicated_and_match_frontend():
+    import ast
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    auth_src = (repo_root / "api" / "cards_accounts" / "auth_routes.py").read_text(
+        encoding="utf-8"
+    )
+    tree = ast.parse(auth_src)
+    raw_icons = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "VALID_PROFILE_ICONS"
+            for t in node.targets
+        ):
+            raw_icons = [elt.value for elt in node.value.elts]
+            break
+
+    assert raw_icons, "VALID_PROFILE_ICONS not found"
+    assert len(raw_icons) == len(set(raw_icons)), "Duplicate icons in VALID_PROFILE_ICONS"
+
+    js_src = (repo_root / "public" / "profile-icons.js").read_text(encoding="utf-8")
+    js_icons = json.loads(
+        js_src.split("export const PROFILE_ICONS = ", 1)[1].strip().rstrip(";")
+    )
+    js_keys = [entry["key"] for entry in js_icons]
+    assert len(js_keys) == len(set(js_keys)), "Duplicate keys in public/profile-icons.js"
+    assert set(js_keys) == set(raw_icons)
+    assert {"seal", "unicorn"} <= set(js_keys)
