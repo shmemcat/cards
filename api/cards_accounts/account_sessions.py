@@ -2,7 +2,8 @@
 
 import hashlib
 import secrets
-from datetime import datetime, timedelta
+import time
+from datetime import timedelta
 from urllib.parse import urlsplit
 
 from flask import current_app, jsonify, request
@@ -10,6 +11,7 @@ from sqlalchemy import inspect
 from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 from cards_accounts.extensions import db
 from cards_accounts.models import User
+from cards_accounts.time_utils import utcnow
 
 
 class AccountSession(db.Model):
@@ -21,8 +23,8 @@ class AccountSession(db.Model):
     )
     csrf_token = db.Column(db.String(64), nullable=False)
     credential_hash = db.Column(db.String(64))
-    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
-    last_seen_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
+    last_seen_at = db.Column(db.DateTime, nullable=False, default=utcnow)
     expires_at = db.Column(db.DateTime, nullable=False, index=True)
 
 
@@ -32,6 +34,16 @@ SIGNED_IN_COOKIE_MAX_AGE = SIGNED_IN_SESSION_DAYS * 24 * 3600
 ANONYMOUS_SESSION_TTL = timedelta(minutes=30)
 ANONYMOUS_COOKIE_MAX_AGE = 1800
 SESSION_REFRESH_INTERVAL = timedelta(days=1)
+EXPIRED_SESSION_SWEEP_INTERVAL = 60.0
+
+
+def _should_sweep_expired():
+    now = time.monotonic()
+    last = current_app.extensions.get("cards.last_session_sweep", 0.0)
+    if now - last < EXPIRED_SESSION_SWEEP_INTERVAL:
+        return False
+    current_app.extensions["cards.last_session_sweep"] = now
+    return True
 
 
 def fingerprint(value):
@@ -56,7 +68,7 @@ def current_session():
     if not raw or len(raw) > 128:
         return None
     row = db.session.get(AccountSession, fingerprint(raw))
-    now = datetime.utcnow()
+    now = utcnow()
     if not row:
         return None
     user = db.session.get(User, row.user_id) if row.user_id else None
@@ -152,14 +164,15 @@ def new_session(user=None):
         old_token_hash = identity[0] if identity else None
         if old in db.session:
             db.session.expunge(old)
-    now = datetime.utcnow()
+    now = utcnow()
     if old_token_hash:
         AccountSession.query.filter_by(token_hash=old_token_hash).delete(
             synchronize_session=False
         )
-    AccountSession.query.filter(AccountSession.expires_at <= now).delete(
-        synchronize_session=False
-    )
+    if _should_sweep_expired():
+        AccountSession.query.filter(AccountSession.expires_at <= now).delete(
+            synchronize_session=False
+        )
     raw = secrets.token_urlsafe(32)
     row = AccountSession(
         token_hash=fingerprint(raw),
@@ -189,7 +202,7 @@ def session_response(rotate=False, user=None):
     else:
         try:
             if row.user_id:
-                now = datetime.utcnow()
+                now = utcnow()
                 if row.expires_at < now + SIGNED_IN_SESSION_TTL - SESSION_REFRESH_INTERVAL:
                     row.expires_at = now + SIGNED_IN_SESSION_TTL
                     db.session.commit()

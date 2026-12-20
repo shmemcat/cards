@@ -80,11 +80,8 @@ def send_verification_email(email: str, token: str) -> bool:
         from cards_accounts.account_routes import send_account_email
 
         return send_account_email(SimpleNamespace(email=email), token, "verify")
-    if cards:
-        link = f"{cards}/user/?{urlencode({'view': 'verify', 'token': token})}"
-    else:
-        base_url = current_app.config.get("FRONTEND_URL", "http://localhost:3000")
-        link = f"{base_url}/verify-email?{urlencode({'token': token})}"
+    base_url = current_app.config.get("FRONTEND_URL", "http://localhost:3000")
+    link = f"{base_url}/verify-email?{urlencode({'token': token})}"
     html = verification_email_html(link)
     return _send(email, "Verify your Cards account", html, sender_name="Cards")
 
@@ -96,11 +93,8 @@ def send_password_reset_email(email: str, token: str) -> bool:
         from cards_accounts.account_routes import send_account_email
 
         return send_account_email(SimpleNamespace(email=email), token, "reset")
-    if cards:
-        link = f"{cards}/user/?{urlencode({'view': 'reset', 'token': token})}"
-    else:
-        base_url = current_app.config.get("FRONTEND_URL", "http://localhost:3000")
-        link = f"{base_url}/reset-password?{urlencode({'token': token})}"
+    base_url = current_app.config.get("FRONTEND_URL", "http://localhost:3000")
+    link = f"{base_url}/reset-password?{urlencode({'token': token})}"
     html = password_reset_email_html(link)
     return _send(email, "Reset your Cards password", html, sender_name="Cards")
 

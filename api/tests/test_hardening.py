@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import timedelta
 import io
 import json
 
@@ -15,6 +15,7 @@ from cards_accounts.deletions import DeletionRequest
 from cards_accounts.email_utils import hash_token
 from cards_accounts.extensions import db
 from cards_accounts.models import User
+from cards_accounts.time_utils import utcnow
 from tests.conftest import ORIGIN, PASSWORD, SECRET, post, private_headers, sign_in
 
 
@@ -31,7 +32,7 @@ def test_concurrent_session_revocation_during_last_seen_update_returns_unauthent
     sign_in(client)
     with app.app_context():
         row = AccountSession.query.filter_by(user_id=user).one()
-        row.last_seen_at = datetime.utcnow() - timedelta(minutes=5)
+        row.last_seen_at = utcnow() - timedelta(minutes=5)
         token_hash = row.token_hash
         db.session.commit()
 
@@ -65,8 +66,8 @@ def test_concurrent_session_revocation_during_expiry_slide_returns_anonymous_ses
         row = AccountSession.query.filter_by(user_id=user).one()
         # Fresh last_seen_at skips current_session()'s commit, while expires_at
         # triggers session_response()'s sliding-window update.
-        row.last_seen_at = datetime.utcnow()
-        row.expires_at = datetime.utcnow() + timedelta(days=370)
+        row.last_seen_at = utcnow()
+        row.expires_at = utcnow() + timedelta(days=370)
         token_hash = row.token_hash
         db.session.commit()
 
@@ -97,7 +98,7 @@ def test_concurrent_session_delete_of_expired_session_handles_stale_data(
     sign_in(client)
     with app.app_context():
         row = AccountSession.query.filter_by(user_id=user).one()
-        row.expires_at = datetime.utcnow() - timedelta(seconds=5)
+        row.expires_at = utcnow() - timedelta(seconds=5)
         db.session.commit()
 
     real_commit = db.session.commit
@@ -399,7 +400,7 @@ def test_legacy_verify_email_rejects_null_expiry_and_pending_deletion(client, ap
             password_hash=hash_password(PASSWORD),
             email_verified=False,
             verification_token=hash_token("tok-deleting"),
-            verification_expires=datetime.utcnow() + timedelta(hours=1),
+            verification_expires=utcnow() + timedelta(hours=1),
         )
         db.session.add_all([u1, u2])
         db.session.commit()
@@ -488,3 +489,158 @@ def test_profile_icons_deduplicated_and_match_frontend():
     assert len(js_keys) == len(set(js_keys)), "Duplicate keys in public/profile-icons.js"
     assert set(js_keys) == set(raw_icons)
     assert {"seal", "unicorn"} <= set(js_keys)
+
+
+def test_public_profiles_batches_deletion_check_without_n_plus_1(client, app):
+    from sqlalchemy import event
+
+    with app.app_context():
+        users = [
+            User(
+                username=f"batch_user_{i}",
+                email=f"batch_{i}@example.test",
+                password_hash="not-checked",
+                email_verified=True,
+                profile_icon="cat",
+            )
+            for i in range(10)
+        ]
+        db.session.add_all(users)
+        db.session.commit()
+        ids = [u.id for u in users]
+        db.session.add_all(
+            [DeletionRequest(user_id=ids[0]), DeletionRequest(user_id=ids[5])]
+        )
+        db.session.commit()
+
+    # Warm optional-table schema cache once before counting steady-state SQL.
+    client.post(
+        "/_internal/accounts/v1/profiles",
+        json={"user_ids": [ids[1]]},
+        headers=private_headers(),
+    )
+
+    statements = []
+    with app.app_context():
+        def record(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(db.engine, "before_cursor_execute", record)
+        try:
+            res = client.post(
+                "/_internal/accounts/v1/profiles",
+                json={"user_ids": ids},
+                headers=private_headers(),
+            )
+        finally:
+            event.remove(db.engine, "before_cursor_execute", record)
+
+    assert res.status_code == 200
+    returned_ids = {p["id"] for p in res.json["profiles"]}
+    assert returned_ids == set(ids) - {ids[0], ids[5]}
+    deletion_queries = [s for s in statements if "account_deletion_requests" in s]
+    assert len(deletion_queries) == 1
+    assert not any("sqlite_master" in s or "PRAGMA" in s for s in statements)
+
+
+def test_internal_session_avoids_duplicate_deletion_query(client, app, user):
+    from sqlalchemy import event
+
+    sign_in(client)
+    # Warm schema cache once.
+    client.post("/_internal/accounts/v1/session", headers=private_headers())
+
+    statements = []
+    with app.app_context():
+        def record(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(db.engine, "before_cursor_execute", record)
+        try:
+            res = client.post(
+                "/_internal/accounts/v1/session", headers=private_headers()
+            )
+        finally:
+            event.remove(db.engine, "before_cursor_execute", record)
+
+    assert res.status_code == 200
+    assert res.json["user"]["id"] == user
+    deletion_queries = [s for s in statements if "account_deletion_requests" in s]
+    assert len(deletion_queries) == 1
+    assert not any("sqlite_master" in s or "PRAGMA" in s for s in statements)
+
+
+def test_schema_cache_eliminates_steady_state_reflection_and_invalidates_on_ddl(
+    client, app, user
+):
+    from sqlalchemy import event
+    from cards_accounts.schema import table_columns
+
+    sign_in(client)
+    assert client.get("/account/session").status_code == 200
+
+    statements = []
+    with app.app_context():
+        def record(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(db.engine, "before_cursor_execute", record)
+        try:
+            assert client.get("/account/session").status_code == 200
+            assert (
+                post(
+                    client,
+                    "profile",
+                    {
+                        "card_back": {"game": "golf", "design": "ginkgo"},
+                        "turn_sound": {"game": "golf", "enabled": True},
+                    },
+                ).status_code
+                == 200
+            )
+        finally:
+            event.remove(db.engine, "before_cursor_execute", record)
+
+        assert not any(
+            "sqlite_master" in s or "PRAGMA table" in s for s in statements
+        )
+
+        with db.engine.begin() as conn:
+            conn.execute(text("DROP TABLE account_card_backs"))
+        assert table_columns("account_card_backs") is None
+
+
+def test_new_session_throttles_expired_session_sweep(app):
+    from sqlalchemy import event
+
+    c1 = app.test_client()
+    c2 = app.test_client()
+    assert c1.get("/account/session").status_code == 200
+
+    statements = []
+    with app.app_context():
+        def record(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(db.engine, "before_cursor_execute", record)
+        try:
+            assert c2.get("/account/session").status_code == 200
+        finally:
+            event.remove(db.engine, "before_cursor_execute", record)
+
+    assert not any(
+        "DELETE FROM account_sessions WHERE account_sessions.expires_at" in s
+        for s in statements
+    )
+
+
+def test_utcnow_emits_no_deprecation_warnings():
+    import warnings
+    from datetime import datetime
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        now = utcnow()
+    assert isinstance(now, datetime)
+    assert now.tzinfo is None
+    assert caught == []

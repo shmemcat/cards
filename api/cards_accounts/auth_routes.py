@@ -4,7 +4,7 @@ import os
 import jwt
 import secrets
 from flask import Blueprint, request, jsonify, g, current_app
-from datetime import datetime, timedelta
+from datetime import timedelta
 from sqlalchemy.exc import IntegrityError
 
 from cards_accounts.extensions import db, limiter
@@ -19,6 +19,7 @@ from cards_accounts.email_utils import (
     hash_token,
 )
 from cards_accounts.jwt_utils import get_current_user, require_jwt
+from cards_accounts.time_utils import utcnow
 
 auth_bp = Blueprint("auth", __name__)
 
@@ -191,7 +192,7 @@ def login():
         "av": user.auth_version,
         "username": user.username,
         "email": user.email,
-        "exp": datetime.utcnow() + timedelta(days=7),
+        "exp": utcnow() + timedelta(days=7),
     }
     token = jwt.encode(payload, secret, algorithm="HS256") if secret else None
 
@@ -230,7 +231,7 @@ def verify_email():
         return jsonify({"error": "Invalid or expired link"}), 400
     if (
         user.verification_expires is None
-        or user.verification_expires <= datetime.utcnow()
+        or user.verification_expires <= utcnow()
     ):
         return jsonify({"error": "Verification link expired"}), 400
 
@@ -261,7 +262,7 @@ def forgot_password():
         reset = PasswordResetToken(
             user_id=user.id,
             token_hash=token_hash,
-            expires_at=datetime.utcnow() + timedelta(hours=1),
+            expires_at=utcnow() + timedelta(hours=1),
         )
         db.session.add(reset)
         db.session.commit()

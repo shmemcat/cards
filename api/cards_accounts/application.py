@@ -86,12 +86,19 @@ def create_app(config=None):
         validate_peer(peer)
     db.init_app(app)
     with app.app_context():
-        if db.engine.dialect.name == "sqlite":
-            from sqlalchemy import event
+        from sqlalchemy import event
+        from cards_accounts.schema import clear_schema_cache
 
+        if db.engine.dialect.name == "sqlite":
             @event.listens_for(db.engine, "connect")
             def foreign_keys(connection, record):
                 connection.execute("PRAGMA foreign_keys=ON")
+
+        @event.listens_for(db.engine, "after_cursor_execute")
+        def invalidate_schema_cache(conn, cursor, statement, parameters, context, executemany):
+            head = statement.lstrip()[:7].lower()
+            if head.startswith(("create ", "alter ", "drop ")):
+                clear_schema_cache(conn.engine)
 
     CORS(
         app,

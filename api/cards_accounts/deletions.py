@@ -1,13 +1,13 @@
 """Durable, retryable cleanup. Revoke first; remove the user only after both ACKs."""
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 import json
 import threading
 import uuid
 
 from flask import current_app
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy import inspect
 
 from cards_accounts.account_contracts import DeletionResult
 from cards_accounts.auth_utils import verify_password
@@ -19,6 +19,8 @@ from cards_accounts.models import (
     TurnSoundOption,
     CardBackOption,
 )
+from cards_accounts.schema import has_optional_table
+from cards_accounts.time_utils import utcnow
 
 
 class DeletionRequest(db.Model):
@@ -28,9 +30,9 @@ class DeletionRequest(db.Model):
     user_id = db.Column(db.Integer, nullable=False, unique=True)
     status = db.Column(db.String(16), nullable=False, default="pending")
     acknowledgements = db.Column(db.Text, nullable=False, default="{}")
-    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
     completed_at = db.Column(db.DateTime)
-    retry_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    retry_at = db.Column(db.DateTime, nullable=False, default=utcnow)
     lease_until = db.Column(db.DateTime)
     lease_owner = db.Column(db.String(32))
     attempts = db.Column(db.Integer, nullable=False, default=0)
@@ -38,6 +40,18 @@ class DeletionRequest(db.Model):
 
 def is_deleting(user_id):
     return DeletionRequest.query.filter_by(user_id=user_id).first() is not None
+
+
+def deleting_user_ids(user_ids):
+    if not user_ids:
+        return set()
+    return set(
+        db.session.execute(
+            select(DeletionRequest.user_id).where(
+                DeletionRequest.user_id.in_(user_ids)
+            )
+        ).scalars()
+    )
 
 
 def delete_account(user_id, password):
@@ -81,7 +95,7 @@ def delete_account(user_id, password):
 
 def process_deletion(job_id):
     owner = uuid.uuid4().hex
-    now = datetime.utcnow()
+    now = utcnow()
     job = (
         DeletionRequest.query.populate_existing()
         .filter_by(id=job_id)
@@ -167,16 +181,16 @@ def process_deletion(job_id):
             PasswordResetToken.query.filter_by(user_id=user_id).delete(
                 synchronize_session=False
             )
-            if inspect(db.engine).has_table("account_turn_sound_options"):
+            if has_optional_table("account_turn_sound_options"):
                 TurnSoundOption.query.filter_by(user_id=user_id).delete(
                     synchronize_session=False
                 )
-            if inspect(db.engine).has_table("account_card_backs"):
+            if has_optional_table("account_card_backs"):
                 CardBackOption.query.filter_by(user_id=user_id).delete(
                     synchronize_session=False
                 )
             User.query.filter_by(id=user_id).delete(synchronize_session="fetch")
-            job.status, job.completed_at = "completed", datetime.utcnow()
+            job.status, job.completed_at = "completed", utcnow()
             job.lease_owner, job.lease_until = None, None
             db.session.commit()
             return True
@@ -192,7 +206,7 @@ def process_deletion(job_id):
     )
     if job.lease_owner == owner:
         job.lease_until, job.lease_owner = None, None
-        job.retry_at = datetime.utcnow() + timedelta(
+        job.retry_at = utcnow() + timedelta(
             seconds=min(300, 5 * 2 ** min(job.attempts, 6))
         )
     db.session.commit()
@@ -200,7 +214,7 @@ def process_deletion(job_id):
 
 
 def retry_pending():
-    now = datetime.utcnow()
+    now = utcnow()
     ids = [
         row.id
         for row in DeletionRequest.query.filter(
@@ -225,7 +239,7 @@ def start_worker(app):
                 with app.app_context():
                     retry_pending()
             except Exception:
-                app.logger.error("Account cleanup worker will retry")
+                app.logger.exception("Account cleanup worker failed; will retry")
             stop.wait(5)
 
     thread = threading.Thread(target=run, name="cards-account-cleanup", daemon=True)

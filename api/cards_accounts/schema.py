@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import sys
+from weakref import WeakKeyDictionary
 
 from alembic import command
 from alembic.config import Config
@@ -11,6 +12,45 @@ from sqlalchemy.exc import SQLAlchemyError
 from cards_accounts.extensions import db
 
 REVISION = "accounts_005"
+
+_EXPECTED_OPTIONAL_COLUMNS = {
+    "account_card_backs": frozenset({"user_id", "game", "design", "display_mode"}),
+    "account_turn_sound_options": frozenset(
+        {"user_id", "game", "enabled", "sound", "volume"}
+    ),
+}
+_TABLE_COLUMNS_CACHE: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def clear_schema_cache(engine=None):
+    if engine is None:
+        _TABLE_COLUMNS_CACHE.clear()
+    else:
+        _TABLE_COLUMNS_CACHE.pop(engine, None)
+
+
+def table_columns(table_name):
+    """Return column names for an optional table, caching only complete schemas per engine."""
+    engine = db.engine
+    cached = _TABLE_COLUMNS_CACHE.get(engine)
+    if cached and table_name in cached:
+        return cached[table_name]
+    inspector = inspect(engine)
+    if not inspector.has_table(table_name):
+        return None
+    columns = frozenset(column["name"] for column in inspector.get_columns(table_name))
+    expected = _EXPECTED_OPTIONAL_COLUMNS.get(table_name, frozenset())
+    if expected <= columns:
+        _TABLE_COLUMNS_CACHE.setdefault(engine, {})[table_name] = columns
+    return columns
+
+
+def has_optional_table(table_name):
+    engine = db.engine
+    cached = _TABLE_COLUMNS_CACHE.get(engine)
+    if cached and table_name in cached:
+        return True
+    return table_columns(table_name) is not None
 
 
 def schema_ready():
@@ -67,6 +107,7 @@ def upgrade_schema():
             connection.execute(text("SELECT pg_advisory_xact_lock(61349201001)"))
         configuration.attributes["connection"] = connection
         command.upgrade(configuration, "head")
+    clear_schema_cache(db.engine)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import timedelta
 import json
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -12,6 +12,7 @@ from cards_accounts.account_sessions import AccountSession, fingerprint
 from cards_accounts.email_utils import hash_token
 from cards_accounts.deletions import DeletionRequest, process_deletion
 from cards_accounts.game_client import GameUnavailable
+from cards_accounts.time_utils import utcnow
 from tests.conftest import (
     PASSWORD,
     SECRET,
@@ -138,7 +139,7 @@ def test_session_revocation(client, app, user, kind):
     with app.app_context():
         row = AccountSession.query.filter_by(user_id=user).one()
         if kind == "expired":
-            row.expires_at = datetime.utcnow() - timedelta(seconds=1)
+            row.expires_at = utcnow() - timedelta(seconds=1)
         else:
             row.credential_hash = "invalidated"
         db.session.commit()
@@ -150,16 +151,16 @@ def test_signed_in_session_survives_inactivity_and_slides_expiry(client, app, us
     assert f"Max-Age={400 * 24 * 3600}" in login.headers["Set-Cookie"]
     with app.app_context():
         row = AccountSession.query.filter_by(user_id=user).one()
-        assert row.expires_at > datetime.utcnow() + timedelta(days=399)
-        row.last_seen_at = datetime.utcnow() - timedelta(days=30)
-        row.expires_at = datetime.utcnow() + timedelta(days=370)
+        assert row.expires_at > utcnow() + timedelta(days=399)
+        row.last_seen_at = utcnow() - timedelta(days=30)
+        row.expires_at = utcnow() + timedelta(days=370)
         db.session.commit()
     refreshed = client.get("/account/session")
     assert refreshed.json["user"]["id"] == str(user)
     assert f"Max-Age={400 * 24 * 3600}" in refreshed.headers["Set-Cookie"]
     with app.app_context():
         row = AccountSession.query.filter_by(user_id=user).one()
-        assert row.expires_at > datetime.utcnow() + timedelta(days=399)
+        assert row.expires_at > utcnow() + timedelta(days=399)
     immediate = client.get("/account/session")
     assert immediate.json["user"]["id"] == str(user)
     assert "Set-Cookie" not in immediate.headers

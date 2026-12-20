@@ -1,12 +1,13 @@
 """Credential changes shared by old Hearts clients and the Cards account API."""
 
 import secrets
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from cards_accounts.extensions import db
 from cards_accounts.models import PasswordResetToken, User
 from cards_accounts.auth_utils import hash_password
 from cards_accounts.email_utils import hash_token
+from cards_accounts.time_utils import utcnow
 
 
 def change_email(user, email, keep_session=None):
@@ -16,7 +17,7 @@ def change_email(user, email, keep_session=None):
     user.email = email
     user.email_verified = False
     user.verification_token = hash_token(token)
-    user.verification_expires = datetime.utcnow() + timedelta(hours=24)
+    user.verification_expires = utcnow() + timedelta(hours=24)
     user.auth_version += 1
     sessions = AccountSession.query.filter_by(user_id=user.id)
     if keep_session:
@@ -34,7 +35,7 @@ def reset_password_with_token(token, password):
 
     hashed = hash_token(token)
     reset = PasswordResetToken.query.filter_by(token_hash=hashed).first()
-    if not reset or reset.expires_at <= datetime.utcnow():
+    if not reset or reset.expires_at <= utcnow():
         return False
     # Lock the user before rechecking the token: two valid links for one user
     # must not both succeed, including when consumed through different APIs.
@@ -49,7 +50,7 @@ def reset_password_with_token(token, password):
         .with_for_update()
         .first()
     )
-    if not reset or reset.expires_at <= datetime.utcnow():
+    if not reset or reset.expires_at <= utcnow():
         return False
     user.password_hash = hash_password(password)
     user.auth_version += 1

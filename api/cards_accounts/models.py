@@ -1,9 +1,11 @@
 import secrets
-from datetime import datetime, timedelta
+from datetime import timedelta
 from cards_accounts.extensions import db
 from cards_accounts.game_client import profile_preferences, preferences_available
 from cards_accounts.card_backs import DEFAULT_CARD_BACKS
-from sqlalchemy import event, inspect, select, update
+from cards_accounts.schema import table_columns
+from cards_accounts.time_utils import utcnow
+from sqlalchemy import event, select, update
 
 
 class User(db.Model):
@@ -20,7 +22,7 @@ class User(db.Model):
     email_verified = db.Column(db.Boolean, default=False, nullable=False)
     verification_token = db.Column(db.String(64), unique=True, index=True)
     verification_expires = db.Column(db.DateTime)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    created_at = db.Column(db.DateTime, default=utcnow)
 
     def to_dict(self):
         card_backs = dict(DEFAULT_CARD_BACKS)
@@ -29,13 +31,10 @@ class User(db.Model):
         turn_sound_options = {
             game: {"sound": "pop", "volume": 0.15} for game in turn_sound
         }
-        inspector = inspect(db.engine)
-        if inspector.has_table("account_card_backs"):
-            columns = {
-                column["name"] for column in inspector.get_columns("account_card_backs")
-            }
+        card_back_cols = table_columns("account_card_backs")
+        if card_back_cols is not None:
             fields = [CardBackOption.game, CardBackOption.design]
-            if "display_mode" in columns:
+            if "display_mode" in card_back_cols:
                 fields.append(CardBackOption.display_mode)
             for choice in db.session.execute(
                 select(*fields).where(CardBackOption.user_id == self.id)
@@ -44,14 +43,11 @@ class User(db.Model):
                 card_back_display[choice["game"]] = choice.get(
                     "display_mode", "uniform"
                 )
-        if inspector.has_table("account_turn_sound_options"):
+        turn_sound_cols = table_columns("account_turn_sound_options")
+        if turn_sound_cols is not None:
             # Explicit columns keep existing sessions usable before accounts_003.
-            columns = {
-                column["name"]
-                for column in inspector.get_columns("account_turn_sound_options")
-            }
             fields = [TurnSoundOption.game, TurnSoundOption.enabled]
-            if {"sound", "volume"} <= columns:
+            if {"sound", "volume"} <= turn_sound_cols:
                 fields += [TurnSoundOption.sound, TurnSoundOption.volume]
             rows = db.session.execute(
                 select(*fields).where(TurnSoundOption.user_id == self.id)
@@ -84,7 +80,7 @@ class User(db.Model):
 
         token = secrets.token_urlsafe(32)
         self.verification_token = hash_token(token)
-        self.verification_expires = datetime.utcnow() + timedelta(hours=expires_hours)
+        self.verification_expires = utcnow() + timedelta(hours=expires_hours)
         return token
 
 
@@ -127,7 +123,7 @@ class PasswordResetToken(db.Model):
     user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
     token_hash = db.Column(db.String(255), nullable=False, index=True)
     expires_at = db.Column(db.DateTime, nullable=False)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    created_at = db.Column(db.DateTime, default=utcnow)
 
     user = db.relationship("User", backref=db.backref("reset_tokens", lazy="dynamic"))
 

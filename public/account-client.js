@@ -1,5 +1,6 @@
 import { PROFILE_ICONS } from '/profile-icons.js';
 let pendingSession;
+let cachedSession;
 
 export async function getSession() {
   if (!pendingSession) {
@@ -7,6 +8,7 @@ export async function getSession() {
       .then(async response => {
         const data = await response.json().catch(() => ({}));
         if (!response.ok || typeof data.csrf_token !== 'string') throw new Error(data.error || 'Unable to reach your account. Please try again.');
+        cachedSession = data;
         return data;
       }).finally(() => { pendingSession = undefined; });
   }
@@ -14,15 +16,35 @@ export async function getSession() {
 }
 
 export async function accountRequest(path, data, expectedUserId) {
-  const session = await getSession();
+  let usedCache = Boolean(
+    cachedSession &&
+    typeof cachedSession.csrf_token === 'string' &&
+    (!expectedUserId || cachedSession.user?.id === expectedUserId)
+  );
+  let session = usedCache ? cachedSession : await getSession();
   if (expectedUserId && session.user?.id !== expectedUserId) throw new Error('Your account changed. Please refresh and try again.');
-  const response = await fetch('/api/account/' + path, {
+
+  const send = csrfToken => fetch('/api/account/' + path, {
     method: 'POST', credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': session.csrf_token },
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
     body: JSON.stringify(data || {})
   });
-  const result = await response.json().catch(() => ({}));
+
+  let response = await send(session.csrf_token);
+  let result = await response.json().catch(() => ({}));
+  if (usedCache && response.status === 403 && result.code === 'CSRF_INVALID') {
+    cachedSession = undefined;
+    session = await getSession();
+    if (expectedUserId && session.user?.id !== expectedUserId) throw new Error('Your account changed. Please refresh and try again.');
+    response = await send(session.csrf_token);
+    result = await response.json().catch(() => ({}));
+  }
   if (!response.ok) throw new Error(result.error || 'Unable to update your account. Please try again.');
+  if (typeof result.csrf_token === 'string') {
+    cachedSession = { ...(cachedSession || {}), ...result };
+  } else if (path === 'reset-password') {
+    cachedSession = undefined;
+  }
   if ('user' in result) document.dispatchEvent(new CustomEvent('cards:session', { detail: result }));
   return result;
 }

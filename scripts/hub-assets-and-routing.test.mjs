@@ -254,3 +254,146 @@ test('public/profile-icons.js includes seal and unicorn with valid SVG markup an
     assert.match(entry.svg, /^<svg [^>]*viewBox="0 0 \d+ \d+"[^>]*><path fill="currentColor" d="[^"]+"><\/path><\/svg>$/);
   }
 });
+
+test('nginx configs preserve security headers across API, Socket.IO, static, and legacy vhosts', async () => {
+  const nginxConf = await readFile(resolve(root, 'deploy/nginx.conf'), 'utf8');
+  const apiProxy = await readFile(resolve(root, 'deploy/api-proxy.conf'), 'utf8');
+  const socketProxy = await readFile(resolve(root, 'deploy/socket-proxy.conf'), 'utf8');
+  const splitProxy = await readFile(resolve(root, 'deploy/split/proxy.conf'), 'utf8');
+
+  for (const [name, content] of [
+    ['deploy/api-proxy.conf', apiProxy],
+    ['deploy/socket-proxy.conf', socketProxy],
+  ]) {
+    assert.match(content, /add_header Cache-Control "no-store" always;/, name);
+    assert.match(content, /add_header X-Content-Type-Options nosniff always;/, name);
+    assert.match(
+      content,
+      /add_header Referrer-Policy strict-origin-when-cross-origin always;/,
+      name
+    );
+  }
+
+  // Static asset location must re-declare security headers with `always`.
+  const staticBlock = nginxConf.match(/location ~\* \\\.\(\?:js\|css[\s\S]*?\n    \}/)?.[0];
+  assert.ok(staticBlock, 'Missing static asset location block');
+  assert.match(staticBlock, /add_header X-Content-Type-Options nosniff always;/);
+  assert.match(staticBlock, /add_header Referrer-Policy strict-origin-when-cross-origin always;/);
+
+  // Every server block (main + 3 legacy vhosts) must set client_max_body_size and security headers.
+  const serverBlocks = [...nginxConf.matchAll(/server \{[\s\S]*?\n\}/g)].map(m => m[0]);
+  assert.equal(serverBlocks.length, 4);
+  for (const block of serverBlocks) {
+    assert.match(block, /client_max_body_size 128k;/);
+    assert.match(block, /add_header X-Content-Type-Options nosniff always;/);
+    assert.match(block, /add_header Referrer-Policy strict-origin-when-cross-origin always;/);
+  }
+
+  // Retired /socket.io 426 responses must advertise application/json.
+  assert.match(
+    splitProxy,
+    /location = \/socket\.io \{ default_type application\/json; return 426 /
+  );
+  assert.match(
+    splitProxy,
+    /location \^~ \/socket\.io\/ \{ default_type application\/json; return 426 /
+  );
+});
+
+test('public/account-client.js reuses cached CSRF token and falls back once on CSRF_INVALID', async () => {
+  const dir = await mkdtemp(resolve(tmpdir(), 'cards-client-js-'));
+  const saved = {
+    document: globalThis.document,
+    fetch: globalThis.fetch,
+    CustomEvent: globalThis.CustomEvent,
+  };
+  try {
+    const iconsUrl = pathToFileURL(resolve(root, 'public/profile-icons.js')).href;
+    const clientSrc = (await readFile(resolve(root, 'public/account-client.js'), 'utf8'))
+      .replace("'/profile-icons.js'", JSON.stringify(iconsUrl));
+    const clientPath = resolve(dir, 'account-client.mjs');
+    await writeFile(clientPath, clientSrc);
+
+    globalThis.CustomEvent = class CustomEvent {
+      constructor(type, init = {}) { this.type = type; this.detail = init.detail; }
+    };
+    globalThis.document = { dispatchEvent() {} };
+
+    let sessionFetches = 0;
+    let profileCalls = 0;
+    const csrfHeaders = [];
+    let mode = 'normal';
+
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === '/api/account/session') {
+        sessionFetches += 1;
+        if (mode === 'switched-user') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ user: { id: '99' }, csrf_token: `csrf-${sessionFetches}` }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ user: { id: '42' }, csrf_token: `csrf-${sessionFetches}` }),
+        };
+      }
+      if (url === '/api/account/profile') {
+        profileCalls += 1;
+        csrfHeaders.push(init.headers['X-CSRF-Token']);
+        if (mode === 'stale-once') {
+          mode = 'normal';
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({ code: 'CSRF_INVALID', error: 'Refresh' }),
+          };
+        }
+        if (mode === 'switched-user') {
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({ code: 'CSRF_INVALID', error: 'Refresh' }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ user: { id: '42' }, csrf_token: init.headers['X-CSRF-Token'] }),
+        };
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const { getSession, accountRequest } = await import(`${pathToFileURL(clientPath).href}?t=${Date.now()}`);
+
+    await getSession();
+    assert.equal(sessionFetches, 1);
+
+    // First mutation reuses cached CSRF token without another GET /api/account/session.
+    await accountRequest('profile', { profile_icon: 'dog' }, '42');
+    assert.equal(sessionFetches, 1);
+    assert.deepEqual(csrfHeaders, ['csrf-1']);
+
+    // Stale CSRF triggers a single getSession() refresh and retries with the new token.
+    mode = 'stale-once';
+    await accountRequest('profile', { profile_icon: 'cat' }, '42');
+    assert.equal(sessionFetches, 2);
+    assert.deepEqual(csrfHeaders, ['csrf-1', 'csrf-1', 'csrf-2']);
+
+    // If account changed in another tab on CSRF refresh, abort without retrying the mutation.
+    mode = 'switched-user';
+    const beforeSwitched = profileCalls;
+    await assert.rejects(
+      accountRequest('profile', { profile_icon: 'owl' }, '42'),
+      /Your account changed/
+    );
+    assert.equal(sessionFetches, 3);
+    assert.equal(profileCalls, beforeSwitched + 1);
+  } finally {
+    Object.assign(globalThis, saved);
+    await rm(dir, { recursive: true, force: true });
+  }
+});

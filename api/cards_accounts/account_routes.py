@@ -5,13 +5,13 @@ import os
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy import inspect
+from sqlalchemy import MetaData, Table, inspect, select
 from cards_accounts.deletions import is_deleting
 
 from cards_accounts.account_sessions import (
@@ -35,9 +35,11 @@ from cards_accounts.email_templates import (
 )
 from cards_accounts.email_utils import _send, hash_token
 from cards_accounts.extensions import db, limiter
-from cards_accounts.models import PasswordResetToken, User
+from cards_accounts.models import CardBackOption, PasswordResetToken, TurnSoundOption, User
 from cards_accounts.card_backs import CARD_BACK_DESIGNS, DEFAULT_CARD_BACKS
 from cards_accounts.account_security import change_email, reset_password_with_token
+from cards_accounts.schema import table_columns
+from cards_accounts.time_utils import utcnow
 
 account_bp = Blueprint("cards_account", __name__, url_prefix="/account")
 _dummy_password_hash = None
@@ -68,7 +70,7 @@ def send_account_email(user, token, kind):
             )
         outbox = Path(current_app.config["CARDS_EMAIL_OUTBOX"])
         outbox.mkdir(parents=True, exist_ok=True)
-        name = outbox / f"{datetime.utcnow():%Y%m%d-%H%M%S}-{secrets.token_hex(5)}.json"
+        name = outbox / f"{utcnow():%Y%m%d-%H%M%S}-{secrets.token_hex(5)}.json"
         # Tokens belong only in the local mail sandbox; never in application logs or API responses.
         descriptor = os.open(str(name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as mail:
@@ -183,24 +185,18 @@ def update_account_profile():
         )
     ):
         return jsonify(error="Choose a valid card back."), 400
-    inspector = inspect(db.engine)
-    card_back_table = inspector.has_table("account_card_backs")
-    if card_back is not None and (
-        not card_back_table
-        or (
-            "display" in card_back
-            and "display_mode"
-            not in {
-                column["name"] for column in inspector.get_columns("account_card_backs")
-            }
-        )
-    ):
-        return (
-            jsonify(
-                error="Card back settings are being updated. Please try again shortly."
-            ),
-            503,
-        )
+    card_back_cols = None
+    if card_back is not None:
+        card_back_cols = table_columns("account_card_backs")
+        if card_back_cols is None or (
+            "display" in card_back and "display_mode" not in card_back_cols
+        ):
+            return (
+                jsonify(
+                    error="Card back settings are being updated. Please try again shortly."
+                ),
+                503,
+            )
     turn_sound = data.get("turn_sound")
     if "turn_sound" in data and (
         not isinstance(turn_sound, dict)
@@ -239,10 +235,12 @@ def update_account_profile():
         user.profile_icon = icon
     if card_back is not None:
         User.query.filter_by(id=user.id).with_for_update().one()
-        from sqlalchemy import MetaData, Table, select
-
-        table = Table(
-            "account_card_backs", MetaData(), autoload_with=db.session.connection()
+        table = (
+            CardBackOption.__table__
+            if "display_mode" in card_back_cols
+            else Table(
+                "account_card_backs", MetaData(), autoload_with=db.session.connection()
+            )
         )
         condition = (table.c.user_id == user.id) & (table.c.game == card_back["game"])
         values = {
@@ -258,17 +256,8 @@ def update_account_profile():
                 table.insert().values(user_id=user.id, game=card_back["game"], **values)
             )
     if turn_sound is not None:
-        inspector = inspect(db.engine)
-        table_available = inspector.has_table("account_turn_sound_options")
-        columns = (
-            {
-                column["name"]
-                for column in inspector.get_columns("account_turn_sound_options")
-            }
-            if table_available
-            else set()
-        )
-        if not table_available or (
+        columns = table_columns("account_turn_sound_options")
+        if columns is None or (
             {"sound", "volume"} & turn_sound.keys()
             and not {"sound", "volume"} <= columns
         ):
@@ -280,14 +269,15 @@ def update_account_profile():
             )
         # Serialize first-time option creation for concurrent tabs on PostgreSQL.
         User.query.filter_by(id=user.id).with_for_update().one()
-        # Reflect the adopted columns so old enabled-only clients also work
-        # during the compatible-server stage of the additive upgrade.
-        from sqlalchemy import MetaData, Table, select
-
-        table = Table(
-            "account_turn_sound_options",
-            MetaData(),
-            autoload_with=db.session.connection(),
+        # Use the full model table in steady state; reflect only during pre-upgrade partial schemas.
+        table = (
+            TurnSoundOption.__table__
+            if {"sound", "volume"} <= columns
+            else Table(
+                "account_turn_sound_options",
+                MetaData(),
+                autoload_with=db.session.connection(),
+            )
         )
         condition = (table.c.user_id == user.id) & (table.c.game == turn_sound["game"])
         values = {
@@ -377,7 +367,7 @@ def register():
         password_hash=hash_password(password),
         email_verified=False,
         verification_token=hash_token(token),
-        verification_expires=datetime.utcnow() + timedelta(hours=24),
+        verification_expires=utcnow() + timedelta(hours=24),
     )
     try:
         db.session.add(user)
@@ -405,7 +395,7 @@ def verify_email():
         not user
         or is_deleting(user.id)
         or not user.verification_expires
-        or user.verification_expires <= datetime.utcnow()
+        or user.verification_expires <= utcnow()
     ):
         return jsonify(error="This verification link is invalid or expired."), 400
     user.email_verified, user.verification_token, user.verification_expires = (
@@ -428,7 +418,7 @@ def resend_verification():
         token = secrets.token_urlsafe(32)
         user.verification_token, user.verification_expires = hash_token(
             token
-        ), datetime.utcnow() + timedelta(hours=24)
+        ), utcnow() + timedelta(hours=24)
         db.session.commit()
         send_account_email(user, token, "verify")
     return jsonify(
@@ -450,7 +440,7 @@ def forgot_password():
             PasswordResetToken(
                 user_id=user.id,
                 token_hash=hash_token(token),
-                expires_at=datetime.utcnow() + timedelta(hours=1),
+                expires_at=utcnow() + timedelta(hours=1),
             )
         )
         db.session.commit()
