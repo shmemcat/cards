@@ -5,6 +5,7 @@ import jwt
 import secrets
 from flask import Blueprint, request, jsonify, g, current_app
 from datetime import datetime, timedelta
+from sqlalchemy.exc import IntegrityError
 
 from cards_accounts.extensions import db, limiter
 from cards_accounts.models import (
@@ -24,12 +25,37 @@ auth_bp = Blueprint("auth", __name__)
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{3,64}$")
 MIN_PASSWORD_LEN = 8
+MAX_PASSWORD_LEN = 1024
+MAX_EMAIL_LEN = 255
 AUTH_LIMIT = "5 per minute"
 EMAIL_LIMIT = "3 per minute;5 per hour"
+_dummy_password_hash = None
+
+
+def _json_body() -> dict | None:
+    data = request.get_json(silent=True)
+    if data is None:
+        raw = request.get_data(cache=True)
+        if not raw or not raw.strip():
+            return {}
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _string_field(data: dict, key: str) -> tuple[bool, str]:
+    value = data.get(key)
+    if value is None:
+        return True, ""
+    if not isinstance(value, str):
+        return False, ""
+    return True, value
 
 
 def _validate_email(email: str) -> bool:
-    return bool(email and EMAIL_RE.match(email.strip()))
+    if not isinstance(email, str):
+        return False
+    cleaned = email.strip()
+    return bool(cleaned and len(cleaned) <= MAX_EMAIL_LEN and EMAIL_RE.match(cleaned))
 
 
 def _validate_username(username: str) -> tuple[bool, str]:
@@ -53,10 +79,16 @@ def _validate_password(password: str) -> tuple[bool, str]:
 @auth_bp.route("/register", methods=["POST"])
 @limiter.limit("5 per minute;10 per hour")
 def register():
-    data = request.get_json() or {}
-    username = (data.get("username") or "").strip()
-    email = (data.get("email") or "").strip().lower()
-    password = data.get("password") or ""
+    data = _json_body()
+    if data is None:
+        return jsonify({"error": "Invalid JSON object"}), 400
+    ok_u, raw_username = _string_field(data, "username")
+    ok_e, raw_email = _string_field(data, "email")
+    ok_p, password = _string_field(data, "password")
+    if not (ok_u and ok_e and ok_p):
+        return jsonify({"error": "Username, email, and password must be strings"}), 400
+    username = raw_username.strip()
+    email = raw_email.strip().lower()
 
     ok, msg = _validate_username(username)
     if not ok:
@@ -64,8 +96,8 @@ def register():
     if not _validate_email(email):
         return jsonify({"error": "Invalid email"}), 400
     ok, msg = _validate_password(password)
-    if not ok:
-        return jsonify({"error": msg}), 400
+    if not ok or len(password) > MAX_PASSWORD_LEN:
+        return jsonify({"error": msg or "Password is too long"}), 400
 
     if User.query.filter_by(username=username).first():
         return jsonify({"error": "Username already taken"}), 409
@@ -79,8 +111,12 @@ def register():
         email_verified=False,
     )
     verification_token = user.set_verification_token()
-    db.session.add(user)
-    db.session.commit()
+    try:
+        db.session.add(user)
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"error": "Username or email already registered"}), 409
 
     send_verification_email(email, verification_token)
 
@@ -98,12 +134,20 @@ def register():
 @auth_bp.route("/login", methods=["POST"])
 @limiter.limit(AUTH_LIMIT)
 def login():
-    data = request.get_json() or {}
-    username = (data.get("username") or "").strip()
-    password = data.get("password") or ""
+    global _dummy_password_hash
+    data = _json_body()
+    if data is None:
+        return jsonify({"error": "Invalid JSON object"}), 400
+    ok_u, raw_username = _string_field(data, "username")
+    ok_p, password = _string_field(data, "password")
+    if not (ok_u and ok_p):
+        return jsonify({"error": "Username and password must be strings"}), 400
+    username = raw_username.strip()
 
     if not username or not password:
         return jsonify({"error": "Username or email and password required"}), 401
+    if len(username) > MAX_EMAIL_LEN or len(password) > MAX_PASSWORD_LEN:
+        return jsonify({"error": "Invalid username, email, or password"}), 401
 
     try:
         user = User.query.filter_by(username=username).first()
@@ -115,7 +159,12 @@ def login():
             503,
         )
 
-    if not user or not verify_password(password, user.password_hash):
+    if _dummy_password_hash is None:
+        _dummy_password_hash = hash_password(secrets.token_urlsafe(32))
+    correct = verify_password(
+        password, user.password_hash if user else _dummy_password_hash
+    )
+    if not user or not correct:
         return jsonify({"error": "Invalid username, email, or password"}), 401
     from cards_accounts.deletions import is_deleting
 
@@ -160,19 +209,29 @@ def login():
 @auth_bp.route("/verify-email", methods=["POST"])
 @limiter.limit(AUTH_LIMIT)
 def verify_email():
-    data = request.get_json() or {}
-    token = (data.get("token") or "").strip()
+    data = _json_body()
+    if data is None:
+        return jsonify({"error": "Invalid JSON object"}), 400
+    ok_t, raw_token = _string_field(data, "token")
+    if not ok_t:
+        return jsonify({"error": "Token must be a string"}), 400
+    token = raw_token.strip()
     if not token:
         return jsonify({"error": "Token required"}), 400
+    if len(token) > 256:
+        return jsonify({"error": "Invalid or expired link"}), 400
 
     user = (
         User.query.filter(User.verification_token.in_([hash_token(token), token]))
         .with_for_update(of=User)
         .first()
     )
-    if not user:
+    if not user or is_deleting(user.id):
         return jsonify({"error": "Invalid or expired link"}), 400
-    if user.verification_expires and user.verification_expires < datetime.utcnow():
+    if (
+        user.verification_expires is None
+        or user.verification_expires <= datetime.utcnow()
+    ):
         return jsonify({"error": "Verification link expired"}), 400
 
     user.email_verified = True
@@ -185,8 +244,13 @@ def verify_email():
 @auth_bp.route("/forgot-password", methods=["POST"])
 @limiter.limit(EMAIL_LIMIT)
 def forgot_password():
-    data = request.get_json() or {}
-    email = (data.get("email") or "").strip().lower()
+    data = _json_body()
+    if data is None:
+        return jsonify({"error": "Invalid JSON object"}), 400
+    ok_e, raw_email = _string_field(data, "email")
+    if not ok_e:
+        return jsonify({"error": "Valid email required"}), 400
+    email = raw_email.strip().lower()
     if not _validate_email(email):
         return jsonify({"error": "Valid email required"}), 400
 
@@ -212,15 +276,22 @@ def forgot_password():
 @auth_bp.route("/reset-password", methods=["POST"])
 @limiter.limit(AUTH_LIMIT)
 def reset_password():
-    data = request.get_json() or {}
-    token = (data.get("token") or "").strip()
-    new_password = data.get("password") or ""
+    data = _json_body()
+    if data is None:
+        return jsonify({"error": "Invalid JSON object"}), 400
+    ok_t, raw_token = _string_field(data, "token")
+    ok_p, new_password = _string_field(data, "password")
+    if not (ok_t and ok_p):
+        return jsonify({"error": "Token and password must be strings"}), 400
+    token = raw_token.strip()
 
     if not token:
         return jsonify({"error": "Token required"}), 400
+    if len(token) > 256:
+        return jsonify({"error": "Invalid or expired reset link"}), 400
     ok, msg = _validate_password(new_password)
-    if not ok:
-        return jsonify({"error": msg}), 400
+    if not ok or len(new_password) > MAX_PASSWORD_LEN:
+        return jsonify({"error": msg or "Password is too long"}), 400
 
     from cards_accounts.account_security import reset_password_with_token
 
@@ -232,8 +303,13 @@ def reset_password():
 @auth_bp.route("/resend-verification", methods=["POST"])
 @limiter.limit(EMAIL_LIMIT)
 def resend_verification():
-    data = request.get_json() or {}
-    email = (data.get("email") or "").strip().lower()
+    data = _json_body()
+    if data is None:
+        return jsonify({"error": "Invalid JSON object"}), 400
+    ok_e, raw_email = _string_field(data, "email")
+    if not ok_e:
+        return jsonify({"error": "Valid email required"}), 400
+    email = raw_email.strip().lower()
     if not _validate_email(email):
         return jsonify({"error": "Valid email required"}), 400
 
@@ -479,12 +555,19 @@ VALID_PROFILE_ICONS = {
 @require_jwt
 @limiter.limit("30 per minute")
 def update_profile():
-    data = request.get_json() or {}
+    data = _json_body()
+    if data is None:
+        return jsonify({"error": "Invalid JSON object"}), 400
     user = db.session.get(User, g.current_user.id)
+    if not user or is_deleting(user.id):
+        return jsonify({"error": "Authentication required"}), 401
     changed = False
 
     if "profile_icon" in data:
-        icon = (data["profile_icon"] or "").strip()
+        ok_i, raw_icon = _string_field(data, "profile_icon")
+        if not ok_i:
+            return jsonify({"error": "Invalid profile icon"}), 400
+        icon = raw_icon.strip()
         if icon not in VALID_PROFILE_ICONS:
             return jsonify({"error": f"Invalid profile icon: {icon}"}), 400
         user.profile_icon = icon
@@ -492,7 +575,10 @@ def update_profile():
 
     email_changed = False
     if "email" in data:
-        new_email = (data["email"] or "").strip().lower()
+        ok_e, raw_email = _string_field(data, "email")
+        if not ok_e:
+            return jsonify({"error": "Invalid email"}), 400
+        new_email = raw_email.strip().lower()
         if not _validate_email(new_email):
             return jsonify({"error": "Invalid email"}), 400
         if new_email != user.email:
@@ -508,7 +594,11 @@ def update_profile():
     if not changed:
         return jsonify({"error": "No changes provided"}), 400
 
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"error": "Email already registered"}), 409
 
     if email_changed:
         send_verification_email(user.email, verification_token)
@@ -519,19 +609,28 @@ def update_profile():
 @auth_bp.route("/me", methods=["GET"])
 @require_jwt
 def me():
-    return jsonify({"user": db.session.get(User, g.current_user.id).to_dict()}), 200
+    user = db.session.get(User, g.current_user.id)
+    if not user or is_deleting(user.id):
+        return jsonify({"error": "Authentication required"}), 401
+    return jsonify({"user": user.to_dict()}), 200
 
 
 @auth_bp.route("/account", methods=["DELETE"])
 @require_jwt
 @limiter.limit("3 per minute")
 def delete_account():
-    data = request.get_json() or {}
-    password = data.get("password") or ""
+    data = _json_body()
+    if data is None:
+        return jsonify({"error": "Invalid JSON object"}), 400
+    ok_p, password = _string_field(data, "password")
+    if not ok_p or len(password) > MAX_PASSWORD_LEN:
+        return jsonify({"error": "Password required"}), 400
     return delete_user_account(g.current_user, password)
 
 
 def delete_user_account(user, password):
+    if not user:
+        return jsonify({"error": "Authentication required"}), 401
     from cards_accounts.deletions import delete_account
 
     result = delete_account(user.id, password)

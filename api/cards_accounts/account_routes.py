@@ -306,7 +306,11 @@ def update_account_profile():
     token = None
     if email_changed:
         current = current_session()
-        token = change_email(user, email, keep_session=current.token_hash)
+        keep = None
+        if current is not None:
+            identity = inspect(current).identity
+            keep = identity[0] if identity else None
+        token = change_email(user, email, keep_session=keep)
     try:
         db.session.commit()
     except IntegrityError:
@@ -328,16 +332,15 @@ def update_account_profile():
 @account_bp.post("/delete")
 @limiter.limit("3 per minute")
 def delete_shared_account():
-    if not session_user():
+    user = session_user()
+    if not user:
         return jsonify(error="Sign in to delete your account."), 401
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        data = {}
+    data = body()
     password = field(data, "password")
     if not password or len(password) > 1024:
         return jsonify(error="Please enter your password."), 400
     # Revoke credentials, then wait for durable cleanup acknowledgements.
-    response = current_app.make_response(delete_user_account(session_user(), password))
+    response = current_app.make_response(delete_user_account(user, password))
     if response.status_code not in {200, 202}:
         return response
     request.environ["cards.session"] = None

@@ -1,0 +1,439 @@
+from datetime import datetime, timedelta
+import io
+import json
+
+from argon2.exceptions import VerificationError
+import jwt
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import StaleDataError
+
+from cards_accounts.account_sessions import AccountSession
+from cards_accounts.auth_utils import hash_password, verify_password
+from cards_accounts.deletions import DeletionRequest
+from cards_accounts.email_utils import hash_token
+from cards_accounts.extensions import db
+from cards_accounts.models import User
+from tests.conftest import ORIGIN, PASSWORD, SECRET, post, private_headers, sign_in
+
+
+def _jwt_headers(user_id=42, auth_version=0):
+    token = jwt.encode(
+        {"sub": str(user_id), "av": auth_version}, SECRET, algorithm="HS256"
+    )
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_concurrent_session_revocation_during_last_seen_update_returns_unauthenticated(
+    client, app, user, monkeypatch
+):
+    sign_in(client)
+    with app.app_context():
+        row = AccountSession.query.filter_by(user_id=user).one()
+        row.last_seen_at = datetime.utcnow() - timedelta(minutes=5)
+        token_hash = row.token_hash
+        db.session.commit()
+
+    real_get = db.session.get
+    deleted_once = False
+
+    def racing_get(model, ident, *args, **kwargs):
+        nonlocal deleted_once
+        result = real_get(model, ident, *args, **kwargs)
+        if model is AccountSession and result is not None and not deleted_once:
+            deleted_once = True
+            # Simulate another worker revoking the session after we loaded it.
+            db.session.execute(
+                text("DELETE FROM account_sessions WHERE token_hash = :h"),
+                {"h": token_hash},
+            )
+        return result
+
+    monkeypatch.setattr(db.session, "get", racing_get)
+    res = client.post("/_internal/accounts/v1/session", headers=private_headers())
+    assert res.status_code == 200
+    assert res.json["user"] is None
+    assert res.json["session"] is None
+
+
+def test_concurrent_session_revocation_during_expiry_slide_returns_anonymous_session(
+    client, app, user, monkeypatch
+):
+    sign_in(client)
+    with app.app_context():
+        row = AccountSession.query.filter_by(user_id=user).one()
+        # Fresh last_seen_at skips current_session()'s commit, while expires_at
+        # triggers session_response()'s sliding-window update.
+        row.last_seen_at = datetime.utcnow()
+        row.expires_at = datetime.utcnow() + timedelta(days=370)
+        token_hash = row.token_hash
+        db.session.commit()
+
+    real_commit = db.session.commit
+    triggered = False
+
+    def racing_commit():
+        nonlocal triggered
+        if not triggered:
+            triggered = True
+            db.session.execute(
+                text("DELETE FROM account_sessions WHERE token_hash = :h"),
+                {"h": token_hash},
+            )
+        return real_commit()
+
+    monkeypatch.setattr(db.session, "commit", racing_commit)
+    res = client.get("/account/session")
+    assert res.status_code == 200
+    assert res.json["user"] is None
+    assert res.json["csrf_token"]
+    assert "Set-Cookie" in res.headers
+
+
+def test_concurrent_session_delete_of_expired_session_handles_stale_data(
+    client, app, user, monkeypatch
+):
+    sign_in(client)
+    with app.app_context():
+        row = AccountSession.query.filter_by(user_id=user).one()
+        row.expires_at = datetime.utcnow() - timedelta(seconds=5)
+        db.session.commit()
+
+    real_commit = db.session.commit
+    failed_once = False
+
+    def stale_commit():
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise StaleDataError("concurrently deleted")
+        return real_commit()
+
+    monkeypatch.setattr(db.session, "commit", stale_commit)
+    res = client.get("/account/session")
+    assert res.status_code == 200
+    assert res.json["user"] is None
+    assert res.json["csrf_token"]
+
+
+def test_logout_handles_concurrently_deleted_session_without_500(
+    client, app, user, monkeypatch
+):
+    signed = sign_in(client)
+    csrf = signed.json["csrf_token"]
+    with app.app_context():
+        token_hash = AccountSession.query.filter_by(user_id=user).one().token_hash
+
+    from cards_accounts import account_sessions
+
+    real_new_session = account_sessions.new_session
+
+    def racing_new_session(u=None):
+        # Row was already loaded by protect_account(); delete it before rotation.
+        db.session.execute(
+            text("DELETE FROM account_sessions WHERE token_hash = :h"),
+            {"h": token_hash},
+        )
+        return real_new_session(u)
+
+    monkeypatch.setattr(account_sessions, "new_session", racing_new_session)
+    res = client.post(
+        "/account/logout",
+        json={},
+        headers={"Origin": ORIGIN, "X-CSRF-Token": csrf},
+    )
+    assert res.status_code == 200
+    assert res.json["user"] is None
+    assert res.json["csrf_token"]
+
+
+def test_verify_password_handles_invalid_hash_verification_error_and_bad_types(
+    monkeypatch,
+):
+    valid_hash = hash_password(PASSWORD)
+    assert verify_password(PASSWORD, valid_hash) is True
+    assert verify_password("wrong", valid_hash) is False
+    assert verify_password(PASSWORD, "not-an-argon2-hash") is False
+    assert verify_password(PASSWORD, "") is False
+    assert verify_password(PASSWORD, None) is False
+    assert verify_password(None, valid_hash) is False
+
+    from cards_accounts import auth_utils
+
+    class FailingHasher:
+        def verify(self, *args, **kwargs):
+            raise VerificationError("corrupt")
+
+    monkeypatch.setattr(auth_utils, "_hasher", FailingHasher())
+    assert verify_password(PASSWORD, valid_hash) is False
+
+
+def test_corrupted_password_hash_returns_401_on_login_and_delete(client, app, user):
+    with app.app_context():
+        u = db.session.get(User, user)
+        u.password_hash = "corrupted-non-argon2-hash"
+        db.session.commit()
+
+    assert (
+        client.post(
+            "/login", json={"username": "existing_player", "password": PASSWORD}
+        ).status_code
+        == 401
+    )
+    assert (
+        post(
+            client, "login", {"username": "existing_player", "password": PASSWORD}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.delete(
+            "/account",
+            json={"password": PASSWORD},
+            headers=_jwt_headers(user),
+        ).status_code
+        == 401
+    )
+
+
+def test_app_enforces_max_content_length_and_account_delete_chunked_cap(
+    client, app, user
+):
+    assert app.config["MAX_CONTENT_LENGTH"] == 64 * 1024
+    oversized = '{"username":"' + ("a" * 66000) + '"}'
+    assert (
+        client.post(
+            "/login", data=oversized, content_type="application/json"
+        ).status_code
+        == 413
+    )
+
+    signed = sign_in(client)
+    csrf = signed.json["csrf_token"]
+    chunked_payload = (
+        '{"password":"' + ("x" * 17000) + '"}'
+    ).encode("utf-8")
+    res = client.post(
+        "/account/delete",
+        headers={
+            "Origin": ORIGIN,
+            "X-CSRF-Token": csrf,
+            "Transfer-Encoding": "chunked",
+        },
+        environ_overrides={
+            "CONTENT_LENGTH": "",
+            "CONTENT_TYPE": "application/json",
+            "wsgi.input_terminated": True,
+            "wsgi.input": io.BytesIO(chunked_payload),
+        },
+    )
+    assert res.status_code == 413
+
+
+def test_account_delete_does_not_deref_none_on_second_session_user_call(
+    client, app, user, monkeypatch
+):
+    sign_in(client)
+    from cards_accounts import account_routes
+
+    real_session_user = account_routes.session_user
+    calls = 0
+
+    def flapping_session_user():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return real_session_user()
+        return None
+
+    monkeypatch.setattr(account_routes, "session_user", flapping_session_user)
+    res = post(client, "delete", {"password": PASSWORD})
+    assert res.status_code == 200
+    assert calls == 1
+
+
+@pytest.mark.parametrize("payload", [[1, 2], "text", 123, True, None])
+def test_legacy_auth_endpoints_reject_non_dict_json_with_400(client, user, payload):
+    headers = _jwt_headers(user)
+    raw = json.dumps(payload)
+    endpoints = [
+        ("POST", "/register", {}),
+        ("POST", "/login", {}),
+        ("POST", "/verify-email", {}),
+        ("POST", "/forgot-password", {}),
+        ("POST", "/reset-password", {}),
+        ("POST", "/resend-verification", {}),
+        ("PATCH", "/profile", headers),
+        ("DELETE", "/account", headers),
+    ]
+    for method, path, hdrs in endpoints:
+        res = client.open(
+            path,
+            method=method,
+            data=raw,
+            content_type="application/json",
+            headers=hdrs,
+        )
+        assert res.status_code == 400, f"{method} {path} returned {res.status_code}"
+
+
+def test_legacy_auth_endpoints_reject_malformed_json_and_non_string_fields(
+    client, user
+):
+    headers = _jwt_headers(user)
+    assert (
+        client.post(
+            "/login", data="{not-json", content_type="application/json"
+        ).status_code
+        == 400
+    )
+    cases = [
+        ("POST", "/register", {"username": 123, "email": "a@b.test", "password": PASSWORD}, {}),
+        ("POST", "/register", {"username": "valid_u", "email": ["a@b.test"], "password": PASSWORD}, {}),
+        ("POST", "/register", {"username": "valid_u", "email": "a@b.test", "password": 12345678}, {}),
+        ("POST", "/login", {"username": 123, "password": PASSWORD}, {}),
+        ("POST", "/login", {"username": "existing_player", "password": ["pw"]}, {}),
+        ("POST", "/verify-email", {"token": 12345}, {}),
+        ("POST", "/forgot-password", {"email": {"addr": "a@b.test"}}, {}),
+        ("POST", "/reset-password", {"token": 123, "password": PASSWORD}, {}),
+        ("POST", "/reset-password", {"token": "tok", "password": 12345678}, {}),
+        ("POST", "/resend-verification", {"email": 999}, {}),
+        ("PATCH", "/profile", {"profile_icon": 123}, headers),
+        ("PATCH", "/profile", {"email": ["new@example.test"]}, headers),
+        ("DELETE", "/account", {"password": 12345678}, headers),
+    ]
+    for method, path, body_data, hdrs in cases:
+        res = client.open(path, method=method, json=body_data, headers=hdrs)
+        assert res.status_code == 400, f"{method} {path} {body_data} -> {res.status_code}"
+
+
+def test_legacy_login_performs_dummy_password_verify_for_unknown_user(
+    client, monkeypatch
+):
+    from cards_accounts import auth_routes
+
+    calls = []
+    real_verify = auth_routes.verify_password
+
+    def spy_verify(plain, hashed):
+        calls.append((plain, hashed))
+        return real_verify(plain, hashed)
+
+    monkeypatch.setattr(auth_routes, "verify_password", spy_verify)
+    res = client.post(
+        "/login", json={"username": "no_such_user", "password": PASSWORD}
+    )
+    assert res.status_code == 401
+    assert len(calls) == 1
+    assert calls[0][0] == PASSWORD
+    assert calls[0][1].startswith("$argon2")
+
+
+def test_legacy_register_and_email_change_enforce_email_length_and_integrity_error(
+    client, app, user, monkeypatch
+):
+    long_email = ("a" * 245) + "@example.test"
+    assert len(long_email) > 255
+    assert (
+        client.post(
+            "/register",
+            json={"username": "long_email_user", "email": long_email, "password": PASSWORD},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.patch(
+            "/profile",
+            json={"email": long_email},
+            headers=_jwt_headers(user),
+        ).status_code
+        == 400
+    )
+
+    real_commit = db.session.commit
+    fail_next = True
+
+    def conflicting_commit():
+        nonlocal fail_next
+        if fail_next:
+            fail_next = False
+            raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed"))
+        return real_commit()
+
+    monkeypatch.setattr(db.session, "commit", conflicting_commit)
+    reg = client.post(
+        "/register",
+        json={"username": "race_user", "email": "race@example.test", "password": PASSWORD},
+    )
+    assert reg.status_code == 409
+
+    fail_next = True
+    emails_sent = []
+    monkeypatch.setattr(
+        "cards_accounts.auth_routes.send_verification_email",
+        lambda *args: emails_sent.append(args),
+    )
+    patch = client.patch(
+        "/profile",
+        json={"email": "race2@example.test"},
+        headers=_jwt_headers(user),
+    )
+    assert patch.status_code == 409
+    assert emails_sent == []
+
+
+def test_legacy_verify_email_rejects_null_expiry_and_pending_deletion(client, app):
+    with app.app_context():
+        u1 = User(
+            username="null_exp_user",
+            email="nullexp@example.test",
+            password_hash=hash_password(PASSWORD),
+            email_verified=False,
+            verification_token=hash_token("tok-null-exp"),
+            verification_expires=None,
+        )
+        u2 = User(
+            username="deleting_user",
+            email="deleting@example.test",
+            password_hash=hash_password(PASSWORD),
+            email_verified=False,
+            verification_token=hash_token("tok-deleting"),
+            verification_expires=datetime.utcnow() + timedelta(hours=1),
+        )
+        db.session.add_all([u1, u2])
+        db.session.commit()
+        u1_id, u2_id = u1.id, u2.id
+        db.session.add(DeletionRequest(user_id=u2_id))
+        db.session.commit()
+
+    assert client.post("/verify-email", json={"token": "tok-null-exp"}).status_code == 400
+    assert client.post("/verify-email", json={"token": "tok-deleting"}).status_code == 400
+    with app.app_context():
+        assert db.session.get(User, u1_id).email_verified is False
+        assert db.session.get(User, u2_id).email_verified is False
+
+
+def test_legacy_me_and_profile_guard_concurrent_user_deletion(
+    client, app, user, monkeypatch
+):
+    from cards_accounts.account_contracts import AccountIdentity
+
+    ghost = AccountIdentity(user, "existing_player", "cat", True, "argyle", "single-leaves")
+    monkeypatch.setattr(
+        "cards_accounts.jwt_utils.get_current_user",
+        lambda: _set_current_user(ghost),
+    )
+    with app.app_context():
+        db.session.delete(db.session.get(User, user))
+        db.session.commit()
+
+    assert client.get("/me").status_code == 401
+    assert client.patch("/profile", json={"profile_icon": "dog"}).status_code == 401
+
+
+def _set_current_user(identity):
+    from flask import g
+
+    g.current_user = identity
+    return identity

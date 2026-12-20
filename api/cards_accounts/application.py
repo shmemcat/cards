@@ -17,6 +17,7 @@ def create_app(config=None):
     app.config.from_mapping(
         SQLALCHEMY_DATABASE_URI=os.environ.get("DATABASE_URL", "sqlite:///accounts.db"),
         SQLALCHEMY_TRACK_MODIFICATIONS=False,
+        MAX_CONTENT_LENGTH=64 * 1024,
         JWT_SECRET=os.environ.get("JWT_SECRET", ""),
         CARDS_PUBLIC_URL=os.environ.get("CARDS_PUBLIC_URL", ""),
         CORS_ORIGINS=os.environ.get(

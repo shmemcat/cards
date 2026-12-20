@@ -6,6 +6,8 @@ from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
 from flask import current_app, jsonify, request
+from sqlalchemy import inspect
+from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 from cards_accounts.extensions import db
 from cards_accounts.models import User
 
@@ -69,19 +71,39 @@ def current_session():
         )
     )
     if row.expires_at <= now or invalid_user:
-        db.session.delete(row)
-        db.session.commit()
+        token_hash = row.token_hash
+        if row in db.session:
+            db.session.expunge(row)
+        try:
+            AccountSession.query.filter_by(token_hash=token_hash).delete(
+                synchronize_session=False
+            )
+            db.session.commit()
+        except (StaleDataError, ObjectDeletedError):
+            db.session.rollback()
         return None
     if row.last_seen_at < now - timedelta(minutes=1):
         row.last_seen_at = now
-        db.session.commit()
+        try:
+            db.session.commit()
+        except (StaleDataError, ObjectDeletedError):
+            db.session.rollback()
+            return None
     request.environ["cards.session"] = row
     return row
 
 
 def session_user():
     row = current_session()
-    return db.session.get(User, row.user_id) if row and row.user_id else None
+    if not row:
+        return None
+    try:
+        user_id = row.user_id
+    except ObjectDeletedError:
+        db.session.rollback()
+        request.environ["cards.session"] = None
+        return None
+    return db.session.get(User, user_id) if user_id else None
 
 
 def valid_origin():
@@ -109,34 +131,52 @@ def valid_origin():
 
 def valid_csrf(row):
     token = request.headers.get("X-CSRF-Token", "")
-    return bool(
-        row
-        and token
-        and valid_origin()
-        and secrets.compare_digest(row.csrf_token, token)
-    )
+    if not row or not token or not valid_origin():
+        return False
+    try:
+        expected = row.csrf_token
+    except ObjectDeletedError:
+        db.session.rollback()
+        request.environ["cards.session"] = None
+        return False
+    return secrets.compare_digest(expected, token)
 
 
 def new_session(user=None):
+    user_id = user.id if user else None
+    credential_hash = fingerprint(user.password_hash) if user else None
     old = current_session()
-    if old:
-        db.session.delete(old)
+    old_token_hash = None
+    if old is not None:
+        identity = inspect(old).identity
+        old_token_hash = identity[0] if identity else None
+        if old in db.session:
+            db.session.expunge(old)
     now = datetime.utcnow()
+    if old_token_hash:
+        AccountSession.query.filter_by(token_hash=old_token_hash).delete(
+            synchronize_session=False
+        )
     AccountSession.query.filter(AccountSession.expires_at <= now).delete(
         synchronize_session=False
     )
     raw = secrets.token_urlsafe(32)
     row = AccountSession(
         token_hash=fingerprint(raw),
-        user_id=user.id if user else None,
+        user_id=user_id,
         csrf_token=secrets.token_urlsafe(32),
-        credential_hash=fingerprint(user.password_hash) if user else None,
+        credential_hash=credential_hash,
         created_at=now,
         last_seen_at=now,
-        expires_at=now + (SIGNED_IN_SESSION_TTL if user else ANONYMOUS_SESSION_TTL),
+        expires_at=now + (SIGNED_IN_SESSION_TTL if user_id else ANONYMOUS_SESSION_TTL),
     )
     db.session.add(row)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except (StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        db.session.add(row)
+        db.session.commit()
     request.environ["cards.session"] = row
     return row, raw
 
@@ -146,12 +186,19 @@ def session_response(rotate=False, user=None):
     raw = None
     if row is None:
         row, raw = new_session(user)
-    elif row.user_id:
-        now = datetime.utcnow()
-        if row.expires_at < now + SIGNED_IN_SESSION_TTL - SESSION_REFRESH_INTERVAL:
-            row.expires_at = now + SIGNED_IN_SESSION_TTL
-            db.session.commit()
-            raw = request.cookies.get(cookie_name(), "")
+    else:
+        try:
+            if row.user_id:
+                now = datetime.utcnow()
+                if row.expires_at < now + SIGNED_IN_SESSION_TTL - SESSION_REFRESH_INTERVAL:
+                    row.expires_at = now + SIGNED_IN_SESSION_TTL
+                    db.session.commit()
+                    raw = request.cookies.get(cookie_name(), "")
+            _ = (row.user_id, row.csrf_token)
+        except (StaleDataError, ObjectDeletedError):
+            db.session.rollback()
+            request.environ["cards.session"] = None
+            row, raw = new_session()
     user = db.session.get(User, row.user_id) if row.user_id else None
     data = user.to_dict() if user else None
     if data:

@@ -1,5 +1,6 @@
 """Bounded calls to each game's private account-data interface."""
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -49,21 +50,41 @@ def call_game(game, operation, data):
         def redirect_request(self, *args, **kwargs):
             return None
 
-    try:
-        with urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), NoRedirect
-        ).open(request, timeout=2) as response:
-            raw = response.read(65537)
-            if len(raw) > 65536:
-                raise ValueError("Oversized game response")
-            result = json.loads(raw)
-            if not isinstance(result, dict) or (
-                type(result.get("version")) is not int or result["version"] != 1
-            ):
-                raise ValueError("Unsupported game contract")
-            return result
-    except (OSError, ValueError, urllib.error.URLError) as error:
-        raise GameUnavailable("Game service is temporarily unavailable") from error
+    retry_safe = operation == "preferences"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+    for attempt in range(2 if retry_safe else 1):
+        try:
+            with opener.open(request, timeout=2) as response:
+                raw = response.read(65537)
+                if len(raw) > 65536:
+                    raise ValueError("Oversized game response")
+                result = json.loads(raw)
+                if not isinstance(result, dict) or (
+                    type(result.get("version")) is not int or result["version"] != 1
+                ):
+                    raise ValueError("Unsupported game contract")
+                return result
+        except (
+            OSError,
+            ValueError,
+            urllib.error.URLError,
+            http.client.HTTPException,
+        ) as error:
+            reason = getattr(error, "reason", error)
+            transient = not isinstance(
+                error, urllib.error.HTTPError
+            ) and isinstance(
+                reason,
+                (
+                    ConnectionResetError,
+                    ConnectionAbortedError,
+                    BrokenPipeError,
+                    http.client.HTTPException,
+                ),
+            )
+            if retry_safe and attempt == 0 and transient:
+                continue
+            raise GameUnavailable("Game service is temporarily unavailable") from error
 
 
 def profile_preferences(user_id):
