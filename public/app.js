@@ -33,10 +33,20 @@ window.addEventListener('storage', event => {
   } catch {}
 });
 
-import('/account-client.js').then(({ getSession, paintAccount }) => {
-  const refreshAccount = () => getSession().then(paintAccount).catch(() => {});
+import('/account-client.js').then(({ getSession, getSessionEpoch, paintAccount }) => {
+  let paintVersion = 0;
+  const refreshAccount = () => {
+    const epoch = getSessionEpoch();
+    const version = paintVersion;
+    return getSession().then(session => {
+      if (epoch === getSessionEpoch() && version === paintVersion) paintAccount(session);
+    }).catch(() => {});
+  };
   refreshAccount();
   window.addEventListener('focus', refreshAccount);
   window.addEventListener('pageshow', refreshAccount);
-  document.addEventListener('cards:session', event => paintAccount(event.detail));
+  document.addEventListener('cards:session', event => {
+    paintVersion += 1;
+    paintAccount(event.detail);
+  });
 });

@@ -119,6 +119,23 @@ def session_user():
     return db.session.get(User, user_id) if user_id else None
 
 
+def is_active_session_for_user(token_hash, user):
+    if not token_hash or user is None or not user.email_verified:
+        return False
+    row = (
+        AccountSession.query.populate_existing()
+        .filter_by(token_hash=token_hash, user_id=user.id)
+        .with_for_update()
+        .one_or_none()
+    )
+    if row is None or row.expires_at <= utcnow():
+        return False
+    return secrets.compare_digest(
+        (row.credential_hash or "").encode("utf-8"),
+        fingerprint(user.password_hash).encode("utf-8"),
+    )
+
+
 def valid_origin():
     origin = request.headers.get("Origin")
     public = urlsplit(current_app.config["CARDS_PUBLIC_URL"])

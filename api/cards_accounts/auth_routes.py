@@ -5,8 +5,11 @@ import jwt
 import secrets
 from flask import Blueprint, request, jsonify, g, current_app
 from datetime import timedelta
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import inspect
+from sqlalchemy.exc import IntegrityError, NoResultFound
+from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 
+from cards_accounts.account_sessions import is_active_session_for_user
 from cards_accounts.extensions import db, limiter
 from cards_accounts.models import (
     User,
@@ -557,52 +560,119 @@ def update_profile():
     data = _json_body()
     if data is None:
         return jsonify({"error": "Invalid JSON object"}), 400
-    user = db.session.get(User, g.current_user.id)
-    if not user or is_deleting(user.id):
-        return jsonify({"error": "Authentication required"}), 401
-    changed = False
 
-    if "profile_icon" in data:
+    has_icon = "profile_icon" in data
+    icon = None
+    if has_icon:
         ok_i, raw_icon = _string_field(data, "profile_icon")
         if not ok_i:
             return jsonify({"error": "Invalid profile icon"}), 400
         icon = raw_icon.strip()
         if icon not in VALID_PROFILE_ICONS:
             return jsonify({"error": f"Invalid profile icon: {icon}"}), 400
-        user.profile_icon = icon
-        changed = True
 
-    email_changed = False
-    if "email" in data:
+    has_email = "email" in data
+    new_email = None
+    if has_email:
         ok_e, raw_email = _string_field(data, "email")
         if not ok_e:
             return jsonify({"error": "Invalid email"}), 400
         new_email = raw_email.strip().lower()
         if not _validate_email(new_email):
             return jsonify({"error": "Invalid email"}), 400
-        if new_email != user.email:
+
+    user_id = g.current_user.id
+    auth_method = getattr(g, "current_auth_method", None)
+    session_token_hash = None
+    jwt_av = None
+    if auth_method == "cookie":
+        current = request.environ.get("cards.session")
+        if current is not None:
+            identity = inspect(current).identity
+            session_token_hash = identity[0] if identity else None
+        if not session_token_hash:
+            request.environ["cards.session"] = None
+            return jsonify({"error": "Authentication required"}), 401
+    elif auth_method == "jwt":
+        secret = current_app.config.get("JWT_SECRET")
+        auth = request.headers.get("Authorization", "")
+        if not secret or not auth.startswith("Bearer "):
+            return jsonify({"error": "Authentication required"}), 401
+        try:
+            payload = jwt.decode(auth[7:].strip(), secret, algorithms=["HS256"])
+            jwt_user_id = int(payload.get("sub"))
+            jwt_av = payload.get("av", 0)
+        except (jwt.InvalidTokenError, ValueError, TypeError, OverflowError):
+            return jsonify({"error": "Authentication required"}), 401
+        if jwt_user_id != user_id:
+            return jsonify({"error": "Authentication required"}), 401
+    else:
+        return jsonify({"error": "Authentication required"}), 401
+
+    changed = False
+    email_changed = False
+    verification_token = None
+    target_email = None
+    try:
+        user = (
+            User.query.populate_existing()
+            .filter_by(id=user_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if user is None or is_deleting(user_id) or not user.email_verified:
+            db.session.rollback()
+            request.environ["cards.session"] = None
+            return jsonify({"error": "Authentication required"}), 401
+        if auth_method == "cookie":
+            if not is_active_session_for_user(session_token_hash, user):
+                db.session.rollback()
+                request.environ["cards.session"] = None
+                return jsonify({"error": "Authentication required"}), 401
+        elif jwt_av != user.auth_version:
+            db.session.rollback()
+            return jsonify({"error": "Authentication required"}), 401
+
+        if has_icon:
+            user.profile_icon = icon
+            changed = True
+
+        if has_email and new_email != user.email:
             existing = User.query.filter_by(email=new_email).first()
             if existing and existing.id != user.id:
+                db.session.rollback()
                 return jsonify({"error": "Email already registered"}), 409
             from cards_accounts.account_security import change_email
 
             verification_token = change_email(user, new_email)
             email_changed = True
+            target_email = new_email
             changed = True
 
-    if not changed:
-        return jsonify({"error": "No changes provided"}), 400
+        if not changed:
+            db.session.rollback()
+            return jsonify({"error": "No changes provided"}), 400
 
-    try:
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
         return jsonify({"error": "Email already registered"}), 409
+    except (NoResultFound, StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        request.environ["cards.session"] = None
+        return jsonify({"error": "Authentication required"}), 401
 
     if email_changed:
-        send_verification_email(user.email, verification_token)
+        send_verification_email(target_email, verification_token)
 
-    return jsonify({"user": user.to_dict()}), 200
+    try:
+        user_payload = user.to_dict()
+    except (NoResultFound, StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        request.environ["cards.session"] = None
+        return jsonify({"error": "Authentication required"}), 401
+
+    return jsonify({"user": user_payload}), 200
 
 
 @auth_bp.route("/me", methods=["GET"])

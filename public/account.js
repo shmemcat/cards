@@ -1,4 +1,4 @@
-import { accountRequest, getSession, paintAccount } from '/account-client.js';
+import { accountRequest, getSession, getSessionEpoch, paintAccount } from '/account-client.js';
 import { PROFILE_ICONS } from '/profile-icons.js';
 
 const content = document.getElementById('account-content');
@@ -241,8 +241,10 @@ async function submit(event) {
 
 async function refresh() {
   if (busy) return;
+  const epoch = getSessionEpoch();
   try {
     const next = await getSession();
+    if (busy || epoch !== getSessionEpoch()) return;
     const identityChanged = Boolean(session && session.user?.id !== next.user?.id);
     const profileChanged = session?.user && next.user && (session.user.profile_icon !== next.user.profile_icon || session.user.email !== next.user.email);
     session = next;
@@ -250,6 +252,7 @@ async function refresh() {
     if (identityChanged || !next.user) closeDeleteDialog();
     if (!content.querySelector('form') || identityChanged || profileChanged) render();
   } catch (error) {
+    if (busy || epoch !== getSessionEpoch()) return;
     if (!session) {
       content.innerHTML = '<p id="account-status" class="account-note" role="alert"></p><button class="account-text-link" id="retry" type="button">Try again</button>';
       content.setAttribute('aria-busy', 'false');

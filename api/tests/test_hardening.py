@@ -818,3 +818,242 @@ def test_non_ascii_csrf_and_internal_bearer_tokens_return_clean_errors(
     session_res = client.get("/account/session")
     assert session_res.status_code == 200
     assert session_res.json["user"] is None
+
+
+@pytest.mark.parametrize(
+    "race_kind",
+    [
+        "password_reset",
+        "logout",
+        "email_unverified",
+        "password_hash_changed",
+        "expired_session",
+    ],
+)
+def test_account_profile_rejects_revoked_or_unverified_session_under_lock(
+    client, app, user, monkeypatch, race_kind
+):
+    from cards_accounts import account_routes
+    from cards_accounts.account_security import reset_password_with_token
+    from cards_accounts.models import PasswordResetToken
+
+    sign_in(client)
+    real_session_user = account_routes.session_user
+    sent_emails = []
+    monkeypatch.setattr(
+        account_routes,
+        "send_account_email",
+        lambda *args, **kwargs: sent_emails.append(args),
+    )
+
+    def racing_session_user():
+        loaded = real_session_user()
+        assert loaded is not None
+        if race_kind == "password_reset":
+            raw_token = "reset-race-token-123"
+            db.session.add(
+                PasswordResetToken(
+                    user_id=loaded.id,
+                    token_hash=hash_token(raw_token),
+                    expires_at=utcnow() + timedelta(hours=1),
+                )
+            )
+            db.session.commit()
+            assert reset_password_with_token(raw_token, "NewStrongPass!999") is True
+        elif race_kind == "logout":
+            db.session.execute(
+                text("DELETE FROM account_sessions WHERE user_id = :uid"),
+                {"uid": loaded.id},
+            )
+        elif race_kind == "email_unverified":
+            db.session.execute(
+                text("UPDATE users SET email_verified = 0 WHERE id = :uid"),
+                {"uid": loaded.id},
+            )
+        elif race_kind == "password_hash_changed":
+            db.session.execute(
+                text("UPDATE users SET password_hash = :ph WHERE id = :uid"),
+                {"ph": hash_password("AnotherStrongPass!999"), "uid": loaded.id},
+            )
+        elif race_kind == "expired_session":
+            AccountSession.query.filter_by(user_id=loaded.id).update(
+                {"expires_at": utcnow() - timedelta(seconds=10)},
+                synchronize_session=False,
+            )
+        return loaded
+
+    monkeypatch.setattr(account_routes, "session_user", racing_session_user)
+    res = post(
+        client,
+        "profile",
+        {"profile_icon": "dog", "email": "attacker@evil.test"},
+    )
+    assert res.status_code == 401
+    assert sent_emails == []
+    with app.app_context():
+        persisted = db.session.get(User, user)
+        assert persisted.email == "existing@example.test"
+        assert persisted.profile_icon == "cat"
+
+
+def test_account_profile_email_change_passes_captured_email_string(
+    client, app, user, monkeypatch
+):
+    from cards_accounts import account_routes
+
+    sign_in(client)
+    captured = []
+    real_send = account_routes.send_account_email
+
+    def spy_send(recipient, token, kind):
+        captured.append((recipient, kind))
+        return real_send(recipient, token, kind)
+
+    monkeypatch.setattr(account_routes, "send_account_email", spy_send)
+    res = post(client, "profile", {"email": "captured@example.test"})
+    assert res.status_code == 200
+    assert captured == [("captured@example.test", "verify")]
+
+
+@pytest.mark.parametrize(
+    "race_kind",
+    [
+        "password_reset",
+        "deletion_request",
+        "user_deleted",
+        "email_unverified",
+        "stale_commit",
+        "deleted_before_serialize",
+    ],
+)
+def test_legacy_patch_profile_jwt_handles_concurrent_revocation_and_stale_rows(
+    client, app, user, monkeypatch, race_kind
+):
+    from cards_accounts import jwt_utils
+    from cards_accounts.account_security import reset_password_with_token
+    from cards_accounts.models import PasswordResetToken
+
+    sent_emails = []
+    monkeypatch.setattr(
+        "cards_accounts.auth_routes.send_verification_email",
+        lambda *args: sent_emails.append(args),
+    )
+
+    real_get_current_user = jwt_utils.get_current_user
+
+    def racing_get_current_user():
+        ident = real_get_current_user()
+        assert ident is not None
+        if race_kind == "password_reset":
+            raw_token = "legacy-reset-race-123"
+            db.session.add(
+                PasswordResetToken(
+                    user_id=ident.id,
+                    token_hash=hash_token(raw_token),
+                    expires_at=utcnow() + timedelta(hours=1),
+                )
+            )
+            db.session.commit()
+            assert reset_password_with_token(raw_token, "LegacyNewPass!999") is True
+        elif race_kind == "deletion_request":
+            db.session.add(DeletionRequest(user_id=ident.id))
+            db.session.flush()
+        elif race_kind == "user_deleted":
+            db.session.execute(
+                text("DELETE FROM users WHERE id = :uid"), {"uid": ident.id}
+            )
+        elif race_kind == "email_unverified":
+            db.session.execute(
+                text("UPDATE users SET email_verified = 0 WHERE id = :uid"),
+                {"uid": ident.id},
+            )
+        return ident
+
+    monkeypatch.setattr(jwt_utils, "get_current_user", racing_get_current_user)
+
+    if race_kind == "stale_commit":
+        real_commit = db.session.commit
+        failed_once = False
+
+        def stale_commit():
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                raise StaleDataError("concurrently deleted")
+            return real_commit()
+
+        monkeypatch.setattr(db.session, "commit", stale_commit)
+    elif race_kind == "deleted_before_serialize":
+        real_commit = db.session.commit
+        deleted_once = False
+
+        def commit_then_delete():
+            nonlocal deleted_once
+            result = real_commit()
+            if not deleted_once:
+                deleted_once = True
+                db.session.execute(
+                    text("DELETE FROM users WHERE id = :uid"), {"uid": user}
+                )
+                real_commit()
+            return result
+
+        monkeypatch.setattr(db.session, "commit", commit_then_delete)
+
+    res = client.patch(
+        "/profile",
+        json={"profile_icon": "dog", "email": "legacy-race@example.test"},
+        headers=_jwt_headers(user),
+    )
+    assert res.status_code == 401
+    if race_kind != "deleted_before_serialize":
+        assert sent_emails == []
+        if race_kind != "user_deleted":
+            with app.app_context():
+                persisted = db.session.get(User, user)
+                assert persisted.email == "existing@example.test"
+                assert persisted.profile_icon == "cat"
+
+
+@pytest.mark.parametrize("race_kind", ["session_deleted", "password_hash_changed"])
+def test_legacy_patch_profile_cookie_rechecks_session_under_lock(
+    client, app, user, monkeypatch, race_kind
+):
+    from cards_accounts import jwt_utils
+
+    signed = sign_in(client)
+    csrf = signed.json["csrf_token"]
+    sent_emails = []
+    monkeypatch.setattr(
+        "cards_accounts.auth_routes.send_verification_email",
+        lambda *args: sent_emails.append(args),
+    )
+    real_get_current_user = jwt_utils.get_current_user
+
+    def racing_get_current_user():
+        ident = real_get_current_user()
+        assert ident is not None
+        if race_kind == "session_deleted":
+            db.session.execute(
+                text("DELETE FROM account_sessions WHERE user_id = :uid"),
+                {"uid": ident.id},
+            )
+        elif race_kind == "password_hash_changed":
+            db.session.execute(
+                text("UPDATE users SET password_hash = :ph WHERE id = :uid"),
+                {"ph": hash_password("CookieRacePass!999"), "uid": ident.id},
+            )
+        return ident
+
+    monkeypatch.setattr(jwt_utils, "get_current_user", racing_get_current_user)
+    res = client.patch(
+        "/profile",
+        json={"profile_icon": "dog", "email": "cookie-race@example.test"},
+        headers={"Origin": ORIGIN, "X-CSRF-Token": csrf},
+    )
+    assert res.status_code == 401
+    assert sent_emails == []
+    with app.app_context():
+        persisted = db.session.get(User, user)
+        assert persisted.email == "existing@example.test"
+        assert persisted.profile_icon == "cat"

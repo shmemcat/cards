@@ -12,15 +12,19 @@ def get_user_from_token(token):
 def get_current_user():
     """Accept a shared Cards cookie or a compatible legacy Hearts JWT."""
     user = accounts().cookie_user()
-    if user is None:
-        auth = request.headers.get("Authorization", "")
-        user = (
-            get_user_from_token(auth[7:].strip())
-            if auth.startswith("Bearer ")
-            else None
-        )
+    if user is not None:
+        g.current_user = user
+        g.current_auth_method = "cookie"
+        return user
+    auth = request.headers.get("Authorization", "")
+    user = (
+        get_user_from_token(auth[7:].strip())
+        if auth.startswith("Bearer ")
+        else None
+    )
     if user:
         g.current_user = user
+        g.current_auth_method = "jwt"
     return user
 
 

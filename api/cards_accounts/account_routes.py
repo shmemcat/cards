@@ -18,6 +18,7 @@ from cards_accounts.deletions import is_deleting
 from cards_accounts.account_sessions import (
     AccountSession,
     current_session,
+    is_active_session_for_user,
     new_session,
     session_response,
     session_user,
@@ -54,6 +55,7 @@ def field(data, name):
 
 
 def send_account_email(user, token, kind):
+    address = user if isinstance(user, str) else user.email
     base = current_app.config["CARDS_PUBLIC_URL"].rstrip("/")
     url = f"{base}/user/?{urlencode({'view': kind, 'token': token})}"
     html = (
@@ -76,7 +78,7 @@ def send_account_email(user, token, kind):
         descriptor = os.open(str(name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as mail:
             json.dump(
-                {"to": user.email, "subject": subject, "url": url, "html": html}, mail
+                {"to": address, "subject": subject, "url": url, "html": html}, mail
             )
         return True
     # Keep provider latency out of recovery responses, so email existence cannot
@@ -84,7 +86,7 @@ def send_account_email(user, token, kind):
     if not _mail_slots.acquire(blocking=False):
         current_app.logger.error("Cards email queue is full; request a new link later.")
         return False
-    app, address = current_app._get_current_object(), user.email
+    app = current_app._get_current_object()
 
     def deliver():
         try:
@@ -162,6 +164,14 @@ def update_account_profile():
     if not user:
         return jsonify(error="Sign in to customize your profile."), 401
     user_id = user.id
+    current = current_session()
+    session_token_hash = None
+    if current is not None:
+        identity = inspect(current).identity
+        session_token_hash = identity[0] if identity else None
+    if not session_token_hash:
+        request.environ["cards.session"] = None
+        return jsonify(error="Sign in to customize your profile."), 401
     data = body()
     if not any(
         key in data for key in ("profile_icon", "email", "turn_sound", "card_back")
@@ -243,15 +253,21 @@ def update_account_profile():
         return jsonify(error="Enter a valid email address."), 400
     token = None
     email_changed = False
+    target_email = None
     try:
-        # Serialize profile/option writes and re-check deletion state under the user lock.
+        # Serialize profile/option writes and re-check deletion/revocation under the user lock.
         user = (
             User.query.populate_existing()
             .filter_by(id=user_id)
             .with_for_update()
             .one_or_none()
         )
-        if user is None or is_deleting(user_id):
+        if (
+            user is None
+            or is_deleting(user_id)
+            or not user.email_verified
+            or not is_active_session_for_user(session_token_hash, user)
+        ):
             db.session.rollback()
             request.environ["cards.session"] = None
             return jsonify(error="Sign in to customize your profile."), 401
@@ -318,12 +334,8 @@ def update_account_profile():
                     )
                 )
         if email_changed:
-            current = current_session()
-            keep = None
-            if current is not None:
-                identity = inspect(current).identity
-                keep = identity[0] if identity else None
-            token = change_email(user, email, keep_session=keep)
+            token = change_email(user, email, keep_session=session_token_hash)
+            target_email = email
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
@@ -333,7 +345,7 @@ def update_account_profile():
         request.environ["cards.session"] = None
         return jsonify(error="Sign in to customize your profile."), 401
     if token:
-        send_account_email(user, token, "verify")
+        send_account_email(target_email, token, "verify")
     response = session_response(rotate=email_changed)
     payload = response.get_json()
     payload["message"] = (
@@ -401,7 +413,7 @@ def register():
     except IntegrityError:
         db.session.rollback()
         return jsonify(error="That username or email is already registered."), 409
-    send_account_email(user, token, "verify")
+    send_account_email(email, token, "verify")
     return jsonify(message="Check your email to verify your account."), 201
 
 
@@ -446,7 +458,7 @@ def resend_verification():
             token
         ), utcnow() + timedelta(hours=24)
         db.session.commit()
-        send_account_email(user, token, "verify")
+        send_account_email(email, token, "verify")
     return jsonify(
         message="If that account needs verification, a new link has been sent."
     )
@@ -470,7 +482,7 @@ def forgot_password():
             )
         )
         db.session.commit()
-        send_account_email(user, token, "reset")
+        send_account_email(email, token, "reset")
     return jsonify(
         message="If that email is registered, a password reset link has been sent."
     )

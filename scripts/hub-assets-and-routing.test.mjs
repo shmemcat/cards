@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { apiDestination, proxyTimeout } from './api-destination.mjs';
 import { buildHub } from './build.mjs';
+import { extractAssets } from './check-deployment.mjs';
 import { rewriteSplitProxy } from './split-stack.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -632,4 +633,326 @@ test('public/account.js closes stale delete dialog on session change and preserv
   await runDeleteDialogScenario('sign-out-focus');
   await runDeleteDialogScenario('switch-user-focus');
   await runDeleteDialogScenario('switch-user-no-focus');
+});
+
+test('check-deployment extractAssets matches all cache-busted JS and CSS assets in built HTML', async () => {
+  const out = await mkdtemp(resolve(tmpdir(), 'cards-check-deploy-'));
+  try {
+    const versions = await buildHub({ sourceRoot: resolve(root, 'public'), output: out });
+    const distIndex = await readFile(resolve(out, 'index.html'), 'utf8');
+    const distUser = await readFile(resolve(out, 'user/index.html'), 'utf8');
+
+    assert.deepEqual(extractAssets(distIndex), [
+      `/styles.css?v=${versions['styles.css']}`,
+      `/theme.js?v=${versions['theme.js']}`,
+      `/app.js?v=${versions['app.js']}`,
+    ]);
+    assert.deepEqual(extractAssets(distUser), [
+      `/styles.css?v=${versions['styles.css']}`,
+      `/profile.css?v=${versions['profile.css']}`,
+      `/theme.js?v=${versions['theme.js']}`,
+      `/app.js?v=${versions['app.js']}`,
+      `/account.js?v=${versions['account.js']}`,
+    ]);
+    assert.deepEqual(
+      extractAssets('<link rel="stylesheet" href="/hearts/assets/app.css"><script src="/hearts/assets/app.js"></script><a href="/user/#top"></a>'),
+      ['/hearts/assets/app.css', '/hearts/assets/app.js']
+    );
+  } finally {
+    await rm(out, { recursive: true, force: true });
+  }
+});
+
+async function runFocusSessionRaceScenario(scenario) {
+  const dir = await mkdtemp(resolve(tmpdir(), 'cards-focus-race-'));
+  const saved = {
+    document: globalThis.document,
+    window: globalThis.window,
+    location: globalThis.location,
+    history: globalThis.history,
+    fetch: globalThis.fetch,
+    FormData: globalThis.FormData,
+    CustomEvent: globalThis.CustomEvent,
+    localStorage: globalThis.localStorage,
+    matchMedia: globalThis.matchMedia,
+  };
+  try {
+    const iconsUrl = pathToFileURL(resolve(root, 'public/profile-icons.js')).href;
+    const clientSrc = (await readFile(resolve(root, 'public/account-client.js'), 'utf8'))
+      .replace("'/profile-icons.js'", JSON.stringify(iconsUrl));
+    const clientPath = resolve(dir, 'account-client.mjs');
+    await writeFile(clientPath, clientSrc);
+    const clientUrl = pathToFileURL(clientPath).href;
+
+    const accountSrc = (await readFile(resolve(root, 'public/account.js'), 'utf8'))
+      .replace("'/account-client.js'", JSON.stringify(clientUrl))
+      .replace("'/profile-icons.js'", JSON.stringify(iconsUrl));
+    const accountPath = resolve(dir, 'account.mjs');
+    await writeFile(accountPath, accountSrc);
+
+    const appSrc = (await readFile(resolve(root, 'public/app.js'), 'utf8'))
+      .replace("'/account-client.js'", JSON.stringify(clientUrl));
+    const appPath = resolve(dir, 'app.mjs');
+    await writeFile(appPath, appSrc);
+
+    const makeEl = () => {
+      const listeners = new Map();
+      const attrs = new Map();
+      return {
+        innerHTML: '',
+        textContent: '',
+        value: '',
+        disabled: false,
+        hidden: false,
+        isConnected: true,
+        offsetWidth: 0,
+        content: '',
+        dataset: { theme: 'light' },
+        style: {},
+        classList: { toggle() {}, add() {}, remove() {} },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.get(k); },
+        addEventListener(type, fn) { (listeners.get(type) || listeners.set(type, []).get(type)).push(fn); },
+        listeners,
+        focus() {},
+        append() {},
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+      };
+    };
+
+    const h1 = makeEl();
+    const status = makeEl();
+    const welcome = makeEl();
+    const iconPreviewLabel = makeEl();
+    const iconPreviewCircle = makeEl();
+    const pickerInner = makeEl();
+    const emailInput = makeEl();
+    const emailSaveBtn = makeEl();
+    const emailRow = makeEl();
+    const verificationStatus = makeEl();
+    const deleteAccountBtn = makeEl();
+    const logoutBtn = makeEl();
+    const submitBtn = makeEl();
+    const loginForm = makeEl();
+    loginForm.querySelector = sel => (sel === '[type="submit"]' ? submitBtn : null);
+    loginForm.querySelectorAll = () => [];
+    const content = makeEl();
+    content.querySelector = sel => ({
+      '#account-status': status,
+      '.account-welcome': welcome,
+      '.iconPreviewLabel': iconPreviewLabel,
+      '.iconPreviewCircle': iconPreviewCircle,
+      '.pickerInner': pickerInner,
+      '#profile-email': emailInput,
+      '.emailSaveBtn': emailSaveBtn,
+      '.emailRow': emailRow,
+      '.verificationStatus': verificationStatus,
+      '#delete-account': deleteAccountBtn,
+      '#logout': logoutBtn,
+      form: content.innerHTML.includes('<form') ? loginForm : null,
+      '[type="submit"]': submitBtn,
+    }[sel] || null);
+    content.querySelectorAll = () => [];
+
+    const navLabel = makeEl();
+    const navIcon = makeEl();
+    const navLink = makeEl();
+    navLink.querySelector = sel => (sel === 'span:last-child' ? navLabel : sel === '.user-icon' ? navIcon : null);
+
+    const themeIcon = makeEl();
+    const themeToggle = makeEl();
+    themeToggle.querySelector = sel => (sel === '.theme-icon' ? themeIcon : null);
+    const themeMeta = makeEl();
+    const docEl = makeEl();
+
+    const windowListeners = new Map();
+    const docListeners = new Map();
+    globalThis.CustomEvent = class CustomEvent {
+      constructor(type, init = {}) { this.type = type; this.detail = init.detail; }
+    };
+    globalThis.FormData = class FormData {
+      *[Symbol.iterator]() {
+        yield ['username', 'Alice'];
+        yield ['password', 'secret-password'];
+      }
+    };
+    globalThis.localStorage = { setItem() {}, getItem() { return null; } };
+    globalThis.matchMedia = () => ({ matches: true });
+    globalThis.location = { search: '' };
+    globalThis.history = { replaceState() {} };
+    globalThis.window = {
+      addEventListener(type, fn) {
+        (windowListeners.get(type) || windowListeners.set(type, []).get(type)).push(fn);
+      },
+    };
+    globalThis.document = {
+      title: '',
+      documentElement: docEl,
+      createElement: () => makeEl(),
+      getElementById: id => (id === 'account-content' ? content : id === 'theme-toggle' ? themeToggle : null),
+      querySelector: sel => (sel === '#account h1' ? h1 : sel === 'meta[name="theme-color"]' ? themeMeta : null),
+      querySelectorAll: sel => (sel === '.nav-account' ? [navLink] : []),
+      addEventListener(type, fn) {
+        (docListeners.get(type) || docListeners.set(type, []).get(type)).push(fn);
+      },
+      dispatchEvent(event) {
+        for (const fn of docListeners.get(event.type) || []) fn(event);
+      },
+    };
+
+    const alice = {
+      id: '42',
+      name: 'Alice',
+      email: 'alice@example.test',
+      profile_icon: 'cat',
+      email_verified: true,
+    };
+    const signedInSession = { user: alice, csrf_token: 'alice-csrf' };
+    const signedOutSession = { user: null, csrf_token: 'anon-csrf' };
+
+    let initialSessionDone = false;
+    let holdFocusSession = false;
+    let releaseFocusSession;
+    let holdLogout = false;
+    let releaseLogout;
+    const mutationCsrfTokens = [];
+
+    globalThis.fetch = (url, init = {}) => {
+      if (url === '/api/account/session') {
+        if (!initialSessionDone) {
+          initialSessionDone = true;
+          const initial = scenario === 'login' ? signedOutSession : signedInSession;
+          return Promise.resolve({ ok: true, status: 200, json: async () => initial });
+        }
+        if (holdFocusSession) {
+          holdFocusSession = false;
+          const stale = scenario === 'login' ? signedOutSession : signedInSession;
+          return new Promise(resolveFetch => {
+            releaseFocusSession = () => resolveFetch({ ok: true, status: 200, json: async () => stale });
+          });
+        }
+        const current = scenario === 'login' ? signedInSession : signedOutSession;
+        return Promise.resolve({ ok: true, status: 200, json: async () => current });
+      }
+      if (url === '/api/account/logout') {
+        mutationCsrfTokens.push(init.headers['X-CSRF-Token']);
+        const reply = { ok: true, status: 200, json: async () => ({ user: null, csrf_token: 'post-logout-csrf' }) };
+        if (holdLogout) {
+          holdLogout = false;
+          return new Promise(resolveFetch => {
+            releaseLogout = () => resolveFetch(reply);
+          });
+        }
+        return Promise.resolve(reply);
+      }
+      if (url === '/api/account/login') {
+        mutationCsrfTokens.push(init.headers['X-CSRF-Token']);
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ user: alice, csrf_token: 'post-login-csrf' }),
+        });
+      }
+      if (url === '/api/account/forgot-password') {
+        mutationCsrfTokens.push(init.headers['X-CSRF-Token']);
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ message: 'Sent.' }) });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    await import(`${pathToFileURL(appPath).href}?t=${Date.now()}-${Math.random()}`);
+    await import(`${pathToFileURL(accountPath).href}?t=${Date.now()}-${Math.random()}`);
+    // Wait a tick for app.js's dynamic import('/account-client.js') listener wiring.
+    await new Promise(r => setImmediate(r));
+
+    const focusListeners = windowListeners.get('focus') || [];
+    assert.equal(focusListeners.length, 2, 'Both app.js and account.js should attach focus listeners');
+
+    if (scenario === 'logout') {
+      assert.equal(h1.textContent, 'User');
+      assert.equal(navLabel.textContent, 'Alice');
+
+      // Window focus starts a slow GET /api/account/session before Sign Out click runs.
+      holdFocusSession = true;
+      const focusPromises = focusListeners.map(fn => fn());
+      const [onLogout] = logoutBtn.listeners.get('click') || [];
+      assert.ok(onLogout);
+      await onLogout({ currentTarget: logoutBtn });
+
+      assert.equal(h1.textContent, 'Sign in');
+      assert.equal(navLabel.textContent, 'Guest');
+
+      // Stale pre-logout GET /api/account/session now resolves with Alice.
+      releaseFocusSession();
+      await Promise.all(focusPromises);
+      await new Promise(r => setImmediate(r));
+
+      assert.equal(h1.textContent, 'Sign in');
+      assert.equal(navLabel.textContent, 'Guest');
+
+      // Verify cachedSession was NOT clobbered back to 'alice-csrf'.
+      const { accountRequest } = await import(clientUrl);
+      await accountRequest('forgot-password', { email: 'alice@example.test' });
+      assert.deepEqual(mutationCsrfTokens, ['alice-csrf', 'post-logout-csrf']);
+    } else if (scenario === 'login') {
+      assert.equal(h1.textContent, 'Sign in');
+      assert.equal(navLabel.textContent, 'Guest');
+
+      holdFocusSession = true;
+      const focusPromises = focusListeners.map(fn => fn());
+      const [onSubmit] = loginForm.listeners.get('submit') || [];
+      assert.ok(onSubmit);
+      await onSubmit({ preventDefault() {}, currentTarget: loginForm });
+
+      assert.equal(h1.textContent, 'User');
+      assert.equal(navLabel.textContent, 'Alice');
+
+      // Stale pre-login GET /api/account/session now resolves with Guest.
+      releaseFocusSession();
+      await Promise.all(focusPromises);
+      await new Promise(r => setImmediate(r));
+
+      assert.equal(h1.textContent, 'User');
+      assert.equal(navLabel.textContent, 'Alice');
+
+      const { accountRequest } = await import(clientUrl);
+      await accountRequest('forgot-password', { email: 'alice@example.test' });
+      assert.deepEqual(mutationCsrfTokens, ['anon-csrf', 'post-login-csrf']);
+    } else if (scenario === 'logout-resolves-while-busy') {
+      assert.equal(h1.textContent, 'User');
+      assert.equal(navLabel.textContent, 'Alice');
+
+      holdFocusSession = true;
+      holdLogout = true;
+      const focusPromises = focusListeners.map(fn => fn());
+      const [onLogout] = logoutBtn.listeners.get('click') || [];
+      const logoutPromise = onLogout({ currentTarget: logoutBtn });
+
+      // Stale focus GET resolves while POST /logout is still in flight (busy === true).
+      releaseFocusSession();
+      await Promise.all(focusPromises);
+      await new Promise(r => setImmediate(r));
+
+      releaseLogout();
+      await logoutPromise;
+      await new Promise(r => setImmediate(r));
+
+      assert.equal(h1.textContent, 'Sign in');
+      assert.equal(navLabel.textContent, 'Guest');
+
+      const { accountRequest } = await import(clientUrl);
+      await accountRequest('forgot-password', { email: 'alice@example.test' });
+      assert.deepEqual(mutationCsrfTokens, ['alice-csrf', 'post-logout-csrf']);
+    }
+  } finally {
+    Object.assign(globalThis, saved);
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test('public/account-client.js, account.js, and app.js ignore stale window.focus session responses across mutations', async () => {
+  await runFocusSessionRaceScenario('logout');
+  await runFocusSessionRaceScenario('login');
+  await runFocusSessionRaceScenario('logout-resolves-while-busy');
 });
