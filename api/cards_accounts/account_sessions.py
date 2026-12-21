@@ -8,9 +8,10 @@ from urllib.parse import urlsplit
 
 from flask import current_app, jsonify, request
 from sqlalchemy import inspect
+from sqlalchemy.exc import IntegrityError, NoResultFound
 from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 from cards_accounts.extensions import db
-from cards_accounts.models import User
+from cards_accounts.models import User, with_profile_preferences
 from cards_accounts.time_utils import utcnow
 
 
@@ -207,20 +208,28 @@ def new_session(user=None):
         db.session.commit()
     except (StaleDataError, ObjectDeletedError):
         db.session.rollback()
+        if user_id is not None:
+            raise
         db.session.add(row)
         db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        raise
     row._csrf_token = csrf_token
     request.environ["cards.session"] = row
     return row, raw
 
 
-def session_response(rotate=False, user=None):
+def session_response(rotate=False, user=None, user_data=None):
     row = None if rotate else current_session()
     raw = None
+    if row is None and user is not None:
+        # Caller holds the User row lock and handles commit-time races.
+        row, raw = new_session(user)
     try:
         if row is None:
-            row, raw = new_session(user)
-        elif row.user_id:
+            row, raw = new_session()
+        elif row.user_id and raw is None:
             now = utcnow()
             if row.expires_at < now + SIGNED_IN_SESSION_TTL - SESSION_REFRESH_INTERVAL:
                 row.expires_at = now + SIGNED_IN_SESSION_TTL
@@ -232,9 +241,24 @@ def session_response(rotate=False, user=None):
         request.environ["cards.session"] = None
         row, raw = new_session()
         user_id = None
+        user_data = None
         csrf_token = getattr(row, "_csrf_token", None) or row.csrf_token
-    account_user = db.session.get(User, user_id) if user_id else None
-    data = account_user.to_dict() if account_user else None
+    data = None
+    if user_id:
+        if user_data is not None:
+            data = (
+                dict(user_data)
+                if "preferences" in user_data
+                else with_profile_preferences(user_data, user_id)
+            )
+        else:
+            try:
+                account_user = db.session.get(User, user_id)
+                if account_user is not None and account_user.email_verified:
+                    data = account_user.to_dict()
+            except (NoResultFound, StaleDataError, ObjectDeletedError):
+                db.session.rollback()
+                data = None
     if data:
         data["id"] = str(data["id"])
     response = jsonify(user=data, csrf_token=csrf_token)
@@ -247,7 +271,7 @@ def session_response(rotate=False, user=None):
             samesite="Lax",
             path="/",
             max_age=(
-                SIGNED_IN_COOKIE_MAX_AGE if account_user else ANONYMOUS_COOKIE_MAX_AGE
+                SIGNED_IN_COOKIE_MAX_AGE if data else ANONYMOUS_COOKIE_MAX_AGE
             ),
         )
     response.headers["Cache-Control"] = "no-store"

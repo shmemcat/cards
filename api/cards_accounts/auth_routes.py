@@ -14,6 +14,7 @@ from cards_accounts.extensions import db, limiter
 from cards_accounts.models import (
     User,
     PasswordResetToken,
+    with_profile_preferences,
 )
 from cards_accounts.auth_utils import hash_password, verify_password
 from cards_accounts.email_utils import (
@@ -117,6 +118,9 @@ def register():
     verification_token = user.set_verification_token()
     try:
         db.session.add(user)
+        db.session.flush()
+        uid = user.id
+        user_payload = user.to_dict(include_preferences=False)
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
@@ -127,7 +131,7 @@ def register():
     return (
         jsonify(
             {
-                "user": user.to_dict(),
+                "user": with_profile_preferences(user_payload, uid),
                 "message": "Account created. Check your email to verify your account.",
             }
         ),
@@ -153,11 +157,18 @@ def login():
     if len(username) > MAX_EMAIL_LEN or len(password) > MAX_PASSWORD_LEN:
         return jsonify({"error": "Invalid username, email, or password"}), 401
 
+    matched_email = None
     try:
-        user = User.query.filter_by(username=username).first()
+        user = User.query.populate_existing().filter_by(username=username).first()
         if user is None and _validate_email(username):
-            user = User.query.filter_by(email=username.lower()).first()
+            matched_email = username.lower()
+            user = User.query.populate_existing().filter_by(email=matched_email).first()
+        user_id = user.id if user else None
+        verified_password_hash = user.password_hash if user else None
+        # Release any read transaction before CPU-bound Argon2 verification.
+        db.session.rollback()
     except Exception:
+        db.session.rollback()
         return (
             jsonify({"error": "Unable to reach the server. Please try again later."}),
             503,
@@ -165,36 +176,70 @@ def login():
 
     if _dummy_password_hash is None:
         _dummy_password_hash = hash_password(secrets.token_urlsafe(32))
-    correct = verify_password(
-        password, user.password_hash if user else _dummy_password_hash
-    )
-    if not user or not correct:
+    try:
+        correct = verify_password(
+            password, verified_password_hash or _dummy_password_hash
+        )
+    except Exception:
+        correct = False
+    if not user_id or not verified_password_hash or not correct:
         return jsonify({"error": "Invalid username, email, or password"}), 401
-    from cards_accounts.deletions import is_deleting
 
-    if is_deleting(user.id):
-        return (
-            jsonify(error="Account deletion is processing.", code="DELETION_PENDING"),
-            403,
+    try:
+        user = (
+            User.query.populate_existing()
+            .filter_by(id=user_id)
+            .with_for_update()
+            .one_or_none()
         )
+        if (
+            user is None
+            or (matched_email is not None and user.email != matched_email)
+            or not secrets.compare_digest(
+                (user.password_hash or "").encode("utf-8"),
+                verified_password_hash.encode("utf-8"),
+            )
+        ):
+            db.session.rollback()
+            return jsonify({"error": "Invalid username, email, or password"}), 401
 
-    if not user.email_verified:
-        return (
-            jsonify(
-                {
-                    "error": "Please verify your email before signing in.",
-                    "code": "EMAIL_NOT_VERIFIED",
-                }
-            ),
-            403,
-        )
+        if is_deleting(user.id):
+            db.session.rollback()
+            return (
+                jsonify(
+                    error="Account deletion is processing.", code="DELETION_PENDING"
+                ),
+                403,
+            )
+
+        if not user.email_verified:
+            db.session.rollback()
+            return (
+                jsonify(
+                    {
+                        "error": "Please verify your email before signing in.",
+                        "code": "EMAIL_NOT_VERIFIED",
+                    }
+                ),
+                403,
+            )
+
+        uid = user.id
+        auth_version = user.auth_version
+        account_username = user.username
+        account_email = user.email
+        user_payload = user.to_dict(include_preferences=False)
+        db.session.rollback()
+    except (IntegrityError, NoResultFound, StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        return jsonify({"error": "Invalid username, email, or password"}), 401
 
     secret = current_app.config.get("JWT_SECRET")
     payload = {
-        "sub": str(user.id),
-        "av": user.auth_version,
-        "username": user.username,
-        "email": user.email,
+        "sub": str(uid),
+        "av": auth_version,
+        "username": account_username,
+        "email": account_email,
         "exp": utcnow() + timedelta(days=7),
     }
     token = jwt.encode(payload, secret, algorithm="HS256") if secret else None
@@ -202,7 +247,7 @@ def login():
     return (
         jsonify(
             {
-                "user": user.to_dict(),
+                "user": with_profile_preferences(user_payload, uid),
                 "token": token,
             }
         ),
@@ -244,17 +289,22 @@ def verify_email():
     user.email_verified = True
     user.verification_token = None
     user.verification_expires = None
+    uid = user.id
     try:
+        user_payload = user.to_dict(include_preferences=False)
         db.session.commit()
-    except (StaleDataError, ObjectDeletedError):
-        db.session.rollback()
-        return jsonify({"error": "Invalid or expired link"}), 400
-    try:
-        user_payload = user.to_dict()
     except (NoResultFound, StaleDataError, ObjectDeletedError):
         db.session.rollback()
         return jsonify({"error": "Invalid or expired link"}), 400
-    return jsonify({"message": "Email verified", "user": user_payload}), 200
+    return (
+        jsonify(
+            {
+                "message": "Email verified",
+                "user": with_profile_preferences(user_payload, uid),
+            }
+        ),
+        200,
+    )
 
 
 @auth_bp.route("/forgot-password", methods=["POST"])
@@ -270,18 +320,35 @@ def forgot_password():
     if not _validate_email(email):
         return jsonify({"error": "Valid email required"}), 400
 
-    user = User.query.filter_by(email=email).first()
-    if user and not is_deleting(user.id):
-        raw_token = secrets.token_urlsafe(32)
-        token_hash = hash_token(raw_token)
-        reset = PasswordResetToken(
-            user_id=user.id,
-            token_hash=token_hash,
-            expires_at=utcnow() + timedelta(hours=1),
+    raw_token = None
+    target_email = None
+    try:
+        user = (
+            User.query.populate_existing()
+            .filter_by(email=email)
+            .with_for_update()
+            .one_or_none()
         )
-        db.session.add(reset)
-        db.session.commit()
-        send_password_reset_email(user.email, raw_token)
+        if user is None or user.email != email or is_deleting(user.id):
+            db.session.rollback()
+        else:
+            raw_token = secrets.token_urlsafe(32)
+            target_email = user.email
+            token_hash = hash_token(raw_token)
+            reset = PasswordResetToken(
+                user_id=user.id,
+                token_hash=token_hash,
+                expires_at=utcnow() + timedelta(hours=1),
+            )
+            db.session.add(reset)
+            db.session.commit()
+    except (IntegrityError, NoResultFound, StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        raw_token = None
+        target_email = None
+
+    if raw_token and target_email:
+        send_password_reset_email(target_email, raw_token)
 
     return (
         jsonify({"message": "If that email is registered, we sent a reset link."}),
@@ -329,11 +396,33 @@ def resend_verification():
     if not _validate_email(email):
         return jsonify({"error": "Valid email required"}), 400
 
-    user = User.query.filter_by(email=email).first()
-    if user and not user.email_verified and not is_deleting(user.id):
-        verification_token = user.set_verification_token()
-        db.session.commit()
-        send_verification_email(user.email, verification_token)
+    verification_token = None
+    target_email = None
+    try:
+        user = (
+            User.query.populate_existing()
+            .filter_by(email=email)
+            .with_for_update()
+            .one_or_none()
+        )
+        if (
+            user is None
+            or user.email != email
+            or user.email_verified
+            or is_deleting(user.id)
+        ):
+            db.session.rollback()
+        else:
+            target_email = user.email
+            verification_token = user.set_verification_token()
+            db.session.commit()
+    except (IntegrityError, NoResultFound, StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        verification_token = None
+        target_email = None
+
+    if verification_token and target_email:
+        send_verification_email(target_email, verification_token)
 
     return (
         jsonify(
@@ -699,10 +788,20 @@ def update_profile():
 @auth_bp.route("/me", methods=["GET"])
 @require_jwt
 def me():
-    user = db.session.get(User, g.current_user.id)
-    if not user or is_deleting(user.id):
+    try:
+        user = (
+            User.query.populate_existing()
+            .filter_by(id=g.current_user.id)
+            .one_or_none()
+        )
+        if not user or is_deleting(user.id) or not user.email_verified:
+            return jsonify({"error": "Authentication required"}), 401
+        uid = user.id
+        user_payload = user.to_dict(include_preferences=False)
+    except (NoResultFound, StaleDataError, ObjectDeletedError):
+        db.session.rollback()
         return jsonify({"error": "Authentication required"}), 401
-    return jsonify({"user": user.to_dict()}), 200
+    return jsonify({"user": with_profile_preferences(user_payload, uid)}), 200
 
 
 @auth_bp.route("/account", methods=["DELETE"])

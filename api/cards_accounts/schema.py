@@ -35,7 +35,7 @@ def table_columns(table_name):
     cached = _TABLE_COLUMNS_CACHE.get(engine)
     if cached and table_name in cached:
         return cached[table_name]
-    inspector = inspect(engine)
+    inspector = inspect(db.session.connection())
     if not inspector.has_table(table_name):
         return None
     columns = frozenset(column["name"] for column in inspector.get_columns(table_name))

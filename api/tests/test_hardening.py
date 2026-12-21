@@ -1446,3 +1446,512 @@ def test_verify_email_reloads_stale_identity_map_user_under_lock(
     with app.app_context():
         persisted = db.session.get(User, user)
         assert persisted.email_verified is False
+
+
+@pytest.mark.parametrize("endpoint", ["/account/login", "/login"])
+@pytest.mark.parametrize(
+    "race_kind,login_id,expected_status,expected_code",
+    [
+        ("change_email", "existing_player", 403, "EMAIL_NOT_VERIFIED"),
+        ("change_email", "existing@example.test", 401, None),
+        ("password_reset", "existing_player", 401, None),
+        ("deletion_request", "existing_player", 403, "DELETION_PENDING"),
+        ("user_deleted", "existing_player", 401, None),
+    ],
+)
+def test_login_reloads_and_rechecks_under_lock_after_argon2(
+    client,
+    app,
+    user,
+    monkeypatch,
+    endpoint,
+    race_kind,
+    login_id,
+    expected_status,
+    expected_code,
+):
+    from cards_accounts import account_routes, auth_routes
+    from cards_accounts.account_security import change_email, reset_password_with_token
+    from cards_accounts.models import PasswordResetToken
+
+    target_mod = account_routes if endpoint == "/account/login" else auth_routes
+    real_verify = target_mod.verify_password
+    raced = False
+
+    def racing_verify(plain, hashed):
+        nonlocal raced
+        ok = real_verify(plain, hashed)
+        if not raced:
+            raced = True
+            if race_kind == "change_email":
+                row = db.session.get(User, user)
+                change_email(row, "newowner@example.test")
+                db.session.commit()
+            elif race_kind == "password_reset":
+                raw_token = f"login-reset-{endpoint}"
+                db.session.add(
+                    PasswordResetToken(
+                        user_id=user,
+                        token_hash=hash_token(raw_token),
+                        expires_at=utcnow() + timedelta(hours=1),
+                    )
+                )
+                db.session.commit()
+                assert reset_password_with_token(raw_token, "RotatedPass!999") is True
+            elif race_kind == "deletion_request":
+                db.session.add(DeletionRequest(user_id=user))
+                db.session.commit()
+            elif race_kind == "user_deleted":
+                db.session.execute(
+                    text("DELETE FROM users WHERE id = :uid"), {"uid": user}
+                )
+                db.session.commit()
+        return ok
+
+    monkeypatch.setattr(target_mod, "verify_password", racing_verify)
+
+    if endpoint == "/account/login":
+        res = post(client, "login", {"username": login_id, "password": PASSWORD})
+    else:
+        res = client.post(endpoint, json={"username": login_id, "password": PASSWORD})
+
+    assert raced is True
+    assert res.status_code == expected_status
+    if expected_code is not None:
+        assert res.json["code"] == expected_code
+    assert "user" not in res.json
+    assert "token" not in res.json
+    assert "newowner@example.test" not in res.get_data(as_text=True)
+
+    with app.app_context():
+        assert AccountSession.query.filter_by(user_id=user).count() == 0
+
+    if race_kind == "change_email" and endpoint == "/account/login":
+        # Verify the new email; no pre-email-change session may revive.
+        with app.app_context():
+            u = db.session.get(User, user)
+            u.email_verified = True
+            u.verification_token = None
+            u.verification_expires = None
+            db.session.commit()
+        assert client.get("/account/session").json["user"] is None
+
+
+@pytest.mark.parametrize("error_kind", ["integrity", "stale", "deleted"])
+def test_account_login_handles_commit_errors_without_500_or_session(
+    client, app, user, monkeypatch, error_kind
+):
+    from cards_accounts import account_sessions
+
+    real_commit = db.session.commit
+    failed_once = False
+
+    def failing_commit():
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            if error_kind == "integrity":
+                raise IntegrityError(
+                    "INSERT", {}, Exception("FOREIGN KEY constraint failed")
+                )
+            if error_kind == "stale":
+                raise StaleDataError("concurrently deleted")
+            raise ObjectDeletedError(None, "concurrently deleted")
+        return real_commit()
+
+    csrf = client.get("/account/session").json["csrf_token"]
+    monkeypatch.setattr(db.session, "commit", failing_commit)
+    res = client.post(
+        "/account/login",
+        json={"username": "existing_player", "password": PASSWORD},
+        headers={"Origin": ORIGIN, "X-CSRF-Token": csrf},
+    )
+    assert failed_once is True
+    assert res.status_code == 401
+    assert "Set-Cookie" not in res.headers
+    with app.app_context():
+        assert account_sessions.AccountSession.query.filter_by(user_id=user).count() == 0
+
+
+def test_account_login_ignores_stale_identity_map_user_from_protect_account(
+    client, app, user, monkeypatch
+):
+    from cards_accounts import account_routes
+
+    signed = sign_in(client)
+    csrf = signed.json["csrf_token"]
+    new_hash = hash_password("UpdatedOutsideIdentityMap!999")
+    real_body = account_routes.body
+    updated = False
+
+    def racing_body():
+        nonlocal updated
+        if not updated:
+            updated = True
+            # protect_account() has already loaded User into db.session's identity map.
+            db.session.execute(
+                text("UPDATE users SET password_hash = :ph WHERE id = :uid"),
+                {"ph": new_hash, "uid": user},
+            )
+            db.session.commit()
+        return real_body()
+
+    monkeypatch.setattr(account_routes, "body", racing_body)
+    res = client.post(
+        "/account/login",
+        json={"username": "existing_player", "password": PASSWORD},
+        headers={"Origin": ORIGIN, "X-CSRF-Token": csrf},
+    )
+    assert updated is True
+    assert res.status_code == 401
+
+
+@pytest.mark.parametrize("endpoint", ["/account/forgot-password", "/forgot-password"])
+@pytest.mark.parametrize(
+    "race_kind",
+    [
+        "change_email",
+        "deletion_request",
+        "fk_integrity_on_commit",
+        "stale_on_commit",
+        "deleted_after_commit",
+    ],
+)
+def test_forgot_password_locks_user_and_guards_email_change_and_deletion_races(
+    client, app, user, monkeypatch, endpoint, race_kind
+):
+    from cards_accounts import account_routes, auth_routes
+    from cards_accounts.account_security import change_email
+    from cards_accounts.models import PasswordResetToken
+
+    sent = []
+    if endpoint == "/account/forgot-password":
+        monkeypatch.setattr(
+            account_routes,
+            "send_account_email",
+            lambda recipient, token, kind: sent.append((recipient, token, kind)),
+        )
+    else:
+        monkeypatch.setattr(
+            auth_routes,
+            "send_password_reset_email",
+            lambda recipient, token: sent.append((recipient, token, "reset")),
+        )
+
+    csrf = None
+    if endpoint == "/account/forgot-password":
+        csrf = client.get("/account/session").json["csrf_token"]
+
+    stale_refs = []
+    commit_hook_fired = False
+    if race_kind in {"change_email", "deletion_request"}:
+        if endpoint == "/account/forgot-password":
+            real_body = account_routes.body
+
+            def racing_body():
+                stale_refs.append(db.session.get(User, user))
+                if race_kind == "change_email":
+                    User.query.filter_by(id=user).update(
+                        {
+                            "email": "moved@example.test",
+                            "email_verified": False,
+                        },
+                        synchronize_session=False,
+                    )
+                else:
+                    db.session.add(DeletionRequest(user_id=user))
+                    db.session.flush()
+                return real_body()
+
+            monkeypatch.setattr(account_routes, "body", racing_body)
+        else:
+            real_body = auth_routes._json_body
+
+            def racing_body():
+                stale_refs.append(db.session.get(User, user))
+                if race_kind == "change_email":
+                    User.query.filter_by(id=user).update(
+                        {
+                            "email": "moved@example.test",
+                            "email_verified": False,
+                        },
+                        synchronize_session=False,
+                    )
+                else:
+                    db.session.add(DeletionRequest(user_id=user))
+                    db.session.flush()
+                return real_body()
+
+            monkeypatch.setattr(auth_routes, "_json_body", racing_body)
+    elif race_kind in {"fk_integrity_on_commit", "stale_on_commit"}:
+        real_commit = db.session.commit
+
+        def failing_commit():
+            nonlocal commit_hook_fired
+            if not commit_hook_fired:
+                commit_hook_fired = True
+                if race_kind == "fk_integrity_on_commit":
+                    raise IntegrityError(
+                        "INSERT", {}, Exception("FOREIGN KEY constraint failed")
+                    )
+                raise StaleDataError("concurrently deleted")
+            return real_commit()
+
+        monkeypatch.setattr(db.session, "commit", failing_commit)
+    elif race_kind == "deleted_after_commit":
+        real_commit = db.session.commit
+
+        def commit_then_delete():
+            nonlocal commit_hook_fired
+            result = real_commit()
+            if not commit_hook_fired:
+                commit_hook_fired = True
+                db.session.execute(
+                    text("DELETE FROM password_reset_tokens WHERE user_id = :uid"),
+                    {"uid": user},
+                )
+                db.session.execute(
+                    text("DELETE FROM users WHERE id = :uid"), {"uid": user}
+                )
+                real_commit()
+            return result
+
+        monkeypatch.setattr(db.session, "commit", commit_then_delete)
+
+    if endpoint == "/account/forgot-password":
+        res = client.post(
+            endpoint,
+            json={"email": "existing@example.test"},
+            headers={"Origin": ORIGIN, "X-CSRF-Token": csrf},
+        )
+    else:
+        res = client.post(endpoint, json={"email": "existing@example.test"})
+
+    assert res.status_code == 200
+    if race_kind in {"fk_integrity_on_commit", "stale_on_commit", "deleted_after_commit"}:
+        assert commit_hook_fired is True
+    if race_kind == "deleted_after_commit":
+        assert len(sent) == 1
+        assert sent[0][0] == "existing@example.test"
+    else:
+        assert sent == []
+        with app.app_context():
+            assert PasswordResetToken.query.filter_by(user_id=user).count() == 0
+
+    if race_kind == "change_email":
+        assert len(stale_refs) == 1
+        # Also verify change_email() + reset_password cannot be hijacked.
+        with app.app_context():
+            row = db.session.get(User, user)
+            assert row.email == "existing@example.test"
+            change_email(row, "actualnew@example.test")
+            db.session.commit()
+
+
+@pytest.mark.parametrize(
+    "endpoint", ["/account/resend-verification", "/resend-verification"]
+)
+@pytest.mark.parametrize(
+    "race_kind",
+    [
+        "verify_email",
+        "change_email",
+        "deletion_request",
+        "stale_on_commit",
+        "object_deleted_on_commit",
+        "deleted_after_commit",
+    ],
+)
+def test_resend_verification_locks_user_and_guards_verify_and_deletion_races(
+    client, app, user, monkeypatch, endpoint, race_kind
+):
+    from cards_accounts import account_routes, auth_routes
+
+    with app.app_context():
+        u = db.session.get(User, user)
+        u.email_verified = False
+        u.verification_token = hash_token("initial-verify-token")
+        u.verification_expires = utcnow() + timedelta(hours=1)
+        db.session.commit()
+
+    sent = []
+    if endpoint == "/account/resend-verification":
+        monkeypatch.setattr(
+            account_routes,
+            "send_account_email",
+            lambda recipient, token, kind: sent.append((recipient, token, kind)),
+        )
+    else:
+        monkeypatch.setattr(
+            auth_routes,
+            "send_verification_email",
+            lambda recipient, token: sent.append((recipient, token, "verify")),
+        )
+
+    csrf = None
+    if endpoint == "/account/resend-verification":
+        csrf = client.get("/account/session").json["csrf_token"]
+
+    stale_refs = []
+    commit_hook_fired = False
+    if race_kind in {"verify_email", "change_email", "deletion_request"}:
+        target_mod = (
+            account_routes if endpoint == "/account/resend-verification" else auth_routes
+        )
+        attr = "body" if endpoint == "/account/resend-verification" else "_json_body"
+        real_body = getattr(target_mod, attr)
+
+        def racing_body():
+            stale_refs.append(db.session.get(User, user))
+            if race_kind == "verify_email":
+                User.query.filter_by(id=user).update(
+                    {
+                        "email_verified": True,
+                        "verification_token": None,
+                        "verification_expires": None,
+                    },
+                    synchronize_session=False,
+                )
+            elif race_kind == "change_email":
+                User.query.filter_by(id=user).update(
+                    {"email": "changed-unverified@example.test"},
+                    synchronize_session=False,
+                )
+            else:
+                db.session.add(DeletionRequest(user_id=user))
+                db.session.flush()
+            return real_body()
+
+        monkeypatch.setattr(target_mod, attr, racing_body)
+    elif race_kind in {"stale_on_commit", "object_deleted_on_commit"}:
+        real_commit = db.session.commit
+
+        def failing_commit():
+            nonlocal commit_hook_fired
+            if not commit_hook_fired:
+                commit_hook_fired = True
+                if race_kind == "stale_on_commit":
+                    raise StaleDataError("concurrently deleted")
+                raise ObjectDeletedError(None, "concurrently deleted")
+            return real_commit()
+
+        monkeypatch.setattr(db.session, "commit", failing_commit)
+    elif race_kind == "deleted_after_commit":
+        real_commit = db.session.commit
+
+        def commit_then_delete():
+            nonlocal commit_hook_fired
+            result = real_commit()
+            if not commit_hook_fired:
+                commit_hook_fired = True
+                db.session.execute(
+                    text("DELETE FROM users WHERE id = :uid"), {"uid": user}
+                )
+                real_commit()
+            return result
+
+        monkeypatch.setattr(db.session, "commit", commit_then_delete)
+
+    if endpoint == "/account/resend-verification":
+        res = client.post(
+            endpoint,
+            json={"email": "existing@example.test"},
+            headers={"Origin": ORIGIN, "X-CSRF-Token": csrf},
+        )
+    else:
+        res = client.post(endpoint, json={"email": "existing@example.test"})
+
+    assert res.status_code == 200
+    if race_kind in {
+        "stale_on_commit",
+        "object_deleted_on_commit",
+        "deleted_after_commit",
+    }:
+        assert commit_hook_fired is True
+    if race_kind == "deleted_after_commit":
+        assert len(sent) == 1
+        assert sent[0][0] == "existing@example.test"
+    else:
+        assert sent == []
+        with app.app_context():
+            persisted = db.session.get(User, user)
+            assert persisted.verification_token == hash_token("initial-verify-token")
+
+
+def test_legacy_register_and_verify_email_do_not_read_orm_user_post_commit(
+    client, app, monkeypatch
+):
+    sent = []
+    monkeypatch.setattr(
+        "cards_accounts.auth_routes.send_verification_email",
+        lambda recipient, token: sent.append((recipient, token)),
+    )
+    real_commit = db.session.commit
+    delete_after_next_commit = True
+
+    def commit_then_delete_newest():
+        nonlocal delete_after_next_commit
+        result = real_commit()
+        if delete_after_next_commit:
+            delete_after_next_commit = False
+            db.session.execute(text("DELETE FROM users"))
+            real_commit()
+        return result
+
+    monkeypatch.setattr(db.session, "commit", commit_then_delete_newest)
+    reg = client.post(
+        "/register",
+        json={
+            "username": "postcommit_reg",
+            "email": "postcommit@example.test",
+            "password": PASSWORD,
+        },
+    )
+    assert reg.status_code == 201
+    assert reg.json["user"]["username"] == "postcommit_reg"
+    assert len(sent) == 1
+
+    with app.app_context():
+        u = User(
+            username="postcommit_ver",
+            email="postcommit-ver@example.test",
+            password_hash=hash_password(PASSWORD),
+            email_verified=False,
+            verification_token=hash_token("postcommit-tok"),
+            verification_expires=utcnow() + timedelta(hours=1),
+        )
+        db.session.add(u)
+        real_commit()
+
+    delete_after_next_commit = True
+    ver = client.post("/verify-email", json={"token": "postcommit-tok"})
+    assert ver.status_code == 200
+    assert ver.json["user"]["email_verified"] is True
+
+
+def test_legacy_jwt_rejects_boolean_auth_version_and_unverified_user(client, app, user):
+    bool_token = jwt.encode(
+        {"sub": str(user), "av": False}, SECRET, algorithm="HS256"
+    )
+    res = client.post(
+        "/_internal/accounts/v1/legacy",
+        json={"token": bool_token},
+        headers=private_headers(),
+    )
+    assert res.status_code == 200
+    assert res.json["user"] is None
+
+    with app.app_context():
+        u = db.session.get(User, user)
+        u.email_verified = False
+        db.session.commit()
+
+    valid_token = jwt.encode({"sub": str(user), "av": 0}, SECRET, algorithm="HS256")
+    res_unverified = client.post(
+        "/_internal/accounts/v1/legacy",
+        json={"token": valid_token},
+        headers=private_headers(),
+    )
+    assert res_unverified.status_code == 200
+    assert res_unverified.json["user"] is None
+    assert client.get("/me", headers=_jwt_headers(user)).status_code == 401

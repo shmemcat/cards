@@ -122,34 +122,65 @@ def login():
     username, password = field(data, "username").strip(), field(data, "password")
     if not username or not password or len(username) > 255 or len(password) > 1024:
         return jsonify(error="Check your username or email and password."), 401
-    user = User.query.filter_by(username=username).first()
+    matched_email = None
+    user = User.query.populate_existing().filter_by(username=username).first()
     if user is None and _validate_email(username):
-        user = User.query.filter_by(email=username.lower()).first()
+        matched_email = username.lower()
+        user = User.query.populate_existing().filter_by(email=matched_email).first()
+    user_id = user.id if user else None
+    verified_password_hash = user.password_hash if user else None
+    # Release any read transaction before CPU-bound Argon2 verification.
+    db.session.rollback()
     if _dummy_password_hash is None:
         _dummy_password_hash = hash_password(secrets.token_urlsafe(32))
     try:
         correct = verify_password(
-            password, user.password_hash if user else _dummy_password_hash
+            password, verified_password_hash or _dummy_password_hash
         )
     except Exception:
         correct = False
-    if not user or not correct:
+    if not user_id or not verified_password_hash or not correct:
         return jsonify(error="Check your username or email and password."), 401
-    from cards_accounts.deletions import is_deleting
-
-    if is_deleting(user.id):
-        return (
-            jsonify(error="Account deletion is processing.", code="DELETION_PENDING"),
-            403,
+    try:
+        user = (
+            User.query.populate_existing()
+            .filter_by(id=user_id)
+            .with_for_update()
+            .one_or_none()
         )
-    if not user.email_verified:
-        return (
-            jsonify(
-                error="Verify your email before signing in.", code="EMAIL_NOT_VERIFIED"
-            ),
-            403,
-        )
-    return session_response(rotate=True, user=user)
+        if (
+            user is None
+            or (matched_email is not None and user.email != matched_email)
+            or not secrets.compare_digest(
+                (user.password_hash or "").encode("utf-8"),
+                verified_password_hash.encode("utf-8"),
+            )
+        ):
+            db.session.rollback()
+            return jsonify(error="Check your username or email and password."), 401
+        if is_deleting(user.id):
+            db.session.rollback()
+            return (
+                jsonify(
+                    error="Account deletion is processing.", code="DELETION_PENDING"
+                ),
+                403,
+            )
+        if not user.email_verified:
+            db.session.rollback()
+            return (
+                jsonify(
+                    error="Verify your email before signing in.",
+                    code="EMAIL_NOT_VERIFIED",
+                ),
+                403,
+            )
+        user_payload = user.to_dict(include_preferences=False)
+        return session_response(rotate=True, user=user, user_data=user_payload)
+    except (IntegrityError, NoResultFound, StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        request.environ["cards.session"] = None
+        return jsonify(error="Check your username or email and password."), 401
 
 
 @account_bp.post("/logout")
@@ -254,6 +285,7 @@ def update_account_profile():
     token = None
     email_changed = False
     target_email = None
+    user_payload = None
     try:
         # Serialize profile/option writes and re-check deletion/revocation under the user lock.
         user = (
@@ -336,6 +368,8 @@ def update_account_profile():
         if email_changed:
             token = change_email(user, email, keep_session=session_token_hash)
             target_email = email
+        else:
+            user_payload = user.to_dict(include_preferences=False)
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
@@ -346,7 +380,10 @@ def update_account_profile():
         return jsonify(error="Sign in to customize your profile."), 401
     if token:
         send_account_email(target_email, token, "verify")
-    response = session_response(rotate=email_changed)
+    response = session_response(
+        rotate=email_changed,
+        user_data=None if email_changed else user_payload,
+    )
     payload = response.get_json()
     payload["message"] = (
         "Verification email sent. Verify your new address, then sign in again."
@@ -467,14 +504,35 @@ def resend_verification():
     email = field(body(), "email").strip().lower()
     if not _validate_email(email) or len(email) > 255:
         return jsonify(error="Enter a valid email address."), 400
-    user = User.query.filter_by(email=email).first()
-    if user and not user.email_verified and not is_deleting(user.id):
-        token = secrets.token_urlsafe(32)
-        user.verification_token, user.verification_expires = hash_token(
-            token
-        ), utcnow() + timedelta(hours=24)
-        db.session.commit()
-        send_account_email(email, token, "verify")
+    token = None
+    target_email = None
+    try:
+        user = (
+            User.query.populate_existing()
+            .filter_by(email=email)
+            .with_for_update()
+            .one_or_none()
+        )
+        if (
+            user is None
+            or user.email != email
+            or user.email_verified
+            or is_deleting(user.id)
+        ):
+            db.session.rollback()
+        else:
+            token = secrets.token_urlsafe(32)
+            target_email = user.email
+            user.verification_token, user.verification_expires = hash_token(
+                token
+            ), utcnow() + timedelta(hours=24)
+            db.session.commit()
+    except (IntegrityError, NoResultFound, StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        token = None
+        target_email = None
+    if token and target_email:
+        send_account_email(target_email, token, "verify")
     return jsonify(
         message="If that account needs verification, a new link has been sent."
     )
@@ -486,19 +544,35 @@ def forgot_password():
     email = field(body(), "email").strip().lower()
     if not _validate_email(email) or len(email) > 255:
         return jsonify(error="Enter a valid email address."), 400
-    user = User.query.filter_by(email=email).first()
-    if user and not is_deleting(user.id):
-        token = secrets.token_urlsafe(32)
-        # Keep previous requests valid until one reset is completed, avoiding reset-link denial of service.
-        db.session.add(
-            PasswordResetToken(
-                user_id=user.id,
-                token_hash=hash_token(token),
-                expires_at=utcnow() + timedelta(hours=1),
-            )
+    token = None
+    target_email = None
+    try:
+        user = (
+            User.query.populate_existing()
+            .filter_by(email=email)
+            .with_for_update()
+            .one_or_none()
         )
-        db.session.commit()
-        send_account_email(email, token, "reset")
+        if user is None or user.email != email or is_deleting(user.id):
+            db.session.rollback()
+        else:
+            token = secrets.token_urlsafe(32)
+            target_email = user.email
+            # Keep previous requests valid until one reset is completed, avoiding reset-link denial of service.
+            db.session.add(
+                PasswordResetToken(
+                    user_id=user.id,
+                    token_hash=hash_token(token),
+                    expires_at=utcnow() + timedelta(hours=1),
+                )
+            )
+            db.session.commit()
+    except (IntegrityError, NoResultFound, StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        token = None
+        target_email = None
+    if token and target_email:
+        send_account_email(target_email, token, "reset")
     return jsonify(
         message="If that email is registered, a password reset link has been sent."
     )

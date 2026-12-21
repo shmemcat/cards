@@ -10,6 +10,7 @@ from cards_accounts.models import CardBackOption, User
 from cards_accounts.card_backs import DEFAULT_CARD_BACKS
 from cards_accounts.schema import has_optional_table
 from sqlalchemy import select
+from sqlalchemy.orm.exc import ObjectDeletedError
 
 
 def identity(user, card_backs=None, *, deleting=None):
@@ -41,7 +42,15 @@ def identity(user, card_backs=None, *, deleting=None):
 class LocalAccounts:
     def session(self):
         row = account_sessions.current_session()
-        return AccountSession(row.csrf_token) if row else None
+        if not row:
+            return None
+        try:
+            csrf_token = row.csrf_token
+        except ObjectDeletedError:
+            db.session.rollback()
+            request.environ["cards.session"] = None
+            return None
+        return AccountSession(csrf_token)
 
     def cookie_user(self):
         user = account_sessions.session_user()
@@ -53,10 +62,17 @@ class LocalAccounts:
             return None
         try:
             payload = jwt.decode(token, secret, algorithms=["HS256"])
-            user = db.session.get(User, int(payload.get("sub")))
+            av = payload.get("av", 0)
+            if type(av) is not int:
+                return None
+            user = (
+                User.query.populate_existing()
+                .filter_by(id=int(payload.get("sub")))
+                .one_or_none()
+            )
             return (
                 identity(user)
-                if user and payload.get("av", 0) == user.auth_version
+                if user and user.email_verified and av == user.auth_version
                 else None
             )
         except (jwt.InvalidTokenError, ValueError, TypeError, OverflowError):

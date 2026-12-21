@@ -8,6 +8,14 @@ from cards_accounts.time_utils import utcnow
 from sqlalchemy import event, select, update
 
 
+def with_profile_preferences(data, user_id):
+    return {
+        **data,
+        "preferences": profile_preferences(user_id),
+        "preferences_available": preferences_available(user_id),
+    }
+
+
 class User(db.Model):
     __tablename__ = "users"
 
@@ -24,7 +32,7 @@ class User(db.Model):
     verification_expires = db.Column(db.DateTime)
     created_at = db.Column(db.DateTime, default=utcnow)
 
-    def to_dict(self):
+    def to_dict(self, *, include_preferences=True):
         card_backs = dict(DEFAULT_CARD_BACKS)
         card_back_display = dict.fromkeys(DEFAULT_CARD_BACKS, "uniform")
         turn_sound = dict.fromkeys(("golf", "euchre", "hearts"), False)
@@ -60,7 +68,7 @@ class User(db.Model):
                             "sound": row["sound"],
                             "volume": row["volume"],
                         }
-        return {
+        data = {
             "id": self.id,
             "username": self.username,
             "email": self.email,
@@ -71,9 +79,10 @@ class User(db.Model):
             "turn_sound_options": turn_sound_options,
             "card_backs": card_backs,
             "card_back_display": card_back_display,
-            "preferences": profile_preferences(self.id),
-            "preferences_available": preferences_available(self.id),
         }
+        if include_preferences:
+            return with_profile_preferences(data, self.id)
+        return data
 
     def set_verification_token(self, expires_hours=24):
         from cards_accounts.email_utils import hash_token
