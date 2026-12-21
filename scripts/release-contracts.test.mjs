@@ -211,3 +211,46 @@ test('component workflows remain independent while legacy releases require manua
     assert(legacy.jobs.release.steps.some((step) => step.name === 'Refuse existing legacy image tags'));
   }
 });
+
+test('split PostgreSQL grants stay aligned with postgres-fixture privilege verification', async () => {
+  const grantsSql = await readFile(resolve(root, 'deploy/split/grants.sql'), 'utf8');
+  const fixturePy = await readFile(resolve(root, 'scripts/postgres-fixture.py'), 'utf8');
+
+  const parseGrants = (pattern) => {
+    const byRole = {};
+    for (const match of grantsSql.matchAll(pattern)) {
+      const tables = match[1].split(',').map((name) => name.trim()).filter(Boolean);
+      const role = match[2];
+      byRole[role] ??= new Set();
+      for (const table of tables) byRole[role].add(table);
+    }
+    return Object.fromEntries(
+      Object.entries(byRole).map(([role, set]) => [role, [...set].sort()])
+    );
+  };
+
+  const parsePythonRoleMap = (constantName) => {
+    const blockMatch = fixturePy.match(
+      new RegExp(`${constantName}\\s*=\\s*\\{([\\s\\S]*?)\\n\\}`)
+    );
+    assert.ok(blockMatch, `Missing ${constantName} in scripts/postgres-fixture.py`);
+    const byRole = {};
+    for (const match of blockMatch[1].matchAll(/"([a-z_]+)":\s*\{([^}]+)\}/g)) {
+      const role = match[1];
+      const tables = [...match[2].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]).sort();
+      byRole[role] = tables;
+    }
+    return byRole;
+  };
+
+  const crudGrants = parseGrants(
+    /GRANT\s+SELECT,\s*INSERT,\s*UPDATE,\s*DELETE\s+ON\s+([a-z0-9_,\s]+?)\s+TO\s+([a-z_]+);/g
+  );
+  const versionGrants = parseGrants(
+    /GRANT\s+SELECT\s+ON\s+([a-z0-9_,\s]+?)\s+TO\s+([a-z_]+);/g
+  );
+
+  assert.deepEqual(parsePythonRoleMap('OWNED_TABLES'), crudGrants);
+  assert.deepEqual(parsePythonRoleMap('VERSION_TABLES'), versionGrants);
+  assert.ok(crudGrants.euchre_runtime.includes('euchre_saved_games'));
+});

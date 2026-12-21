@@ -10,18 +10,52 @@ import sys
 from sqlalchemy import MetaData, create_engine, inspect, text
 from sqlalchemy.engine import make_url
 
-url = make_url(os.environ["DATABASE_URL"])
-if (
-    url.host != "db"
-    or url.database not in {"split_rehearsal", "split_legacy", "split_restored", "shmemcity"}
-    or url.username != "migrator"
-):
-    raise RuntimeError("Use only this rehearsal's private disposable database")
-engine = create_engine(url.set(drivername="postgresql+psycopg2"))
-mode = sys.argv[1]
+OWNED_TABLES = {
+    "accounts_runtime": {
+        "users",
+        "account_sessions",
+        "password_reset_tokens",
+        "account_deletion_requests",
+        "account_id_sequence",
+        "account_turn_sound_options",
+        "account_card_backs",
+    },
+    "hearts_runtime": {
+        "active_games",
+        "user_stats",
+        "user_preferences",
+        "difficulty_stats",
+        "game_results",
+        "hearts_account_deletions",
+    },
+    "euchre_runtime": {
+        "euchre_tables",
+        "euchre_game_results",
+        "euchre_account_deletions",
+        "euchre_achievement_state",
+        "euchre_saved_games",
+    },
+}
+VERSION_TABLES = {
+    "accounts_runtime": {"cards_accounts_alembic_version"},
+    "hearts_runtime": {"hearts_alembic_version", "hearts_account_schema_version"},
+    "euchre_runtime": {"euchre_alembic_version", "euchre_account_schema_version"},
+}
 
 
-def seed():
+def engine_for_fixture():
+    url = make_url(os.environ["DATABASE_URL"])
+    if (
+        url.host != "db"
+        or url.database
+        not in {"split_rehearsal", "split_legacy", "split_restored", "shmemcity"}
+        or url.username != "migrator"
+    ):
+        raise RuntimeError("Use only this rehearsal's private disposable database")
+    return create_engine(url.set(drivername="postgresql+psycopg2"))
+
+
+def seed(engine):
     from alembic import command
     from alembic.config import Config
     from cards_accounts.auth_utils import hash_password
@@ -126,7 +160,7 @@ def seed():
             connection.execute(metadata.tables[name].insert().values(**row))
 
 
-def fingerprints():
+def fingerprints(engine):
     with engine.connect() as connection:
         result = {}
         for name in (
@@ -159,128 +193,111 @@ def fingerprints():
         print(json.dumps(result))
 
 
-def privileges():
-    owned = {
-        "accounts_runtime": {
-            "users",
-            "account_sessions",
-            "password_reset_tokens",
-            "account_deletion_requests",
-            "account_id_sequence",
-            "account_turn_sound_options",
-            "account_card_backs",
-        },
-        "hearts_runtime": {
-            "active_games",
-            "user_stats",
-            "user_preferences",
-            "difficulty_stats",
-            "game_results",
-            "hearts_account_deletions",
-        },
-        "euchre_runtime": {
-            "euchre_tables",
-            "euchre_game_results",
-            "euchre_account_deletions",
-            "euchre_achievement_state",
-        },
-    }
-    versions = {
-        "accounts_runtime": {"cards_accounts_alembic_version"},
-        "hearts_runtime": {"hearts_alembic_version", "hearts_account_schema_version"},
-        "euchre_runtime": {"euchre_alembic_version", "euchre_account_schema_version"},
-    }
+def verify_privileges(connection):
+    owned = OWNED_TABLES
+    versions = VERSION_TABLES
     checks = 0
-    with engine.connect() as connection:
-        schema = connection.execute(text("SELECT current_schema()")).scalar_one()
-        tables = inspect(connection).get_table_names()
-        for role in owned:
-            flags = connection.execute(
-                text(
-                    "SELECT rolsuper, rolcreaterole, rolcreatedb, rolinherit FROM pg_roles WHERE rolname=:role"
-                ),
-                {"role": role},
-            ).one()
-            assert not any(flags), (role, flags)
+    schema = connection.execute(text("SELECT current_schema()")).scalar_one()
+    inspector = inspect(connection)
+    tables = inspector.get_table_names(schema=schema)
+    existing_owned = sorted(set(tables) & set().union(*owned.values()))
+    sequences = []
+    for table in existing_owned:
+        columns = {
+            column["name"] for column in inspector.get_columns(table, schema=schema)
+        }
+        if "id" not in columns:
+            continue
+        sequence = connection.execute(
+            text("SELECT pg_get_serial_sequence(:table,'id')"),
+            {"table": f"{schema}.{table}"},
+        ).scalar()
+        if sequence:
+            sequences.append((table, sequence))
+    for role in owned:
+        flags = connection.execute(
+            text(
+                "SELECT rolsuper, rolcreaterole, rolcreatedb, rolinherit FROM pg_roles WHERE rolname=:role"
+            ),
+            {"role": role},
+        ).one()
+        assert not any(flags), (role, flags)
+        assert not connection.execute(
+            text("SELECT has_schema_privilege(:role,:schema,'CREATE')"),
+            {"role": role, "schema": schema},
+        ).scalar_one()
+        for other in owned.keys() - {role}:
             assert not connection.execute(
-                text("SELECT has_schema_privilege(:role,:schema,'CREATE')"),
-                {"role": role, "schema": schema},
+                text("SELECT pg_has_role(:role,:other,'MEMBER')"),
+                {"role": role, "other": other},
             ).scalar_one()
-            for other in owned.keys() - {role}:
-                assert not connection.execute(
-                    text("SELECT pg_has_role(:role,:other,'MEMBER')"),
-                    {"role": role, "other": other},
+        for table in tables:
+            for privilege in (
+                "SELECT",
+                "INSERT",
+                "UPDATE",
+                "DELETE",
+                "TRUNCATE",
+                "REFERENCES",
+                "TRIGGER",
+            ):
+                expected = (
+                    table in owned[role]
+                    and privilege in {"SELECT", "INSERT", "UPDATE", "DELETE"}
+                ) or (table in versions[role] and privilege == "SELECT")
+                actual = connection.execute(
+                    text("SELECT has_table_privilege(:role,:table,:privilege)"),
+                    {
+                        "role": role,
+                        "table": f"{schema}.{table}",
+                        "privilege": privilege,
+                    },
                 ).scalar_one()
-            for table in tables:
-                for privilege in (
-                    "SELECT",
-                    "INSERT",
-                    "UPDATE",
-                    "DELETE",
-                    "TRUNCATE",
-                    "REFERENCES",
-                    "TRIGGER",
-                ):
-                    expected = (
-                        table in owned[role]
-                        and privilege in {"SELECT", "INSERT", "UPDATE", "DELETE"}
-                    ) or (table in versions[role] and privilege == "SELECT")
-                    actual = connection.execute(
-                        text("SELECT has_table_privilege(:role,:table,:privilege)"),
-                        {
-                            "role": role,
-                            "table": f"{schema}.{table}",
-                            "privilege": privilege,
-                        },
-                    ).scalar_one()
-                    assert actual == expected, (
-                        role,
-                        table,
-                        privilege,
-                        actual,
-                        expected,
-                    )
-                    checks += 1
-            for table in set().union(*owned.values()):
-                sequence = (
-                    connection.execute(
-                        text("SELECT pg_get_serial_sequence(:table,'id')"),
-                        {"table": f"{schema}.{table}"},
-                    ).scalar()
-                    if table
-                    not in {
-                        "account_sessions",
-                        "hearts_account_deletions",
-                        "euchre_account_deletions",
-                        "euchre_tables",
-                    }
-                    else None
+                assert actual == expected, (
+                    role,
+                    table,
+                    privilege,
+                    actual,
+                    expected,
                 )
-                if sequence:
-                    for privilege in ("USAGE", "SELECT", "UPDATE"):
-                        actual = connection.execute(
-                            text(
-                                "SELECT has_sequence_privilege(:role,:sequence,:privilege)"
-                            ),
-                            {
-                                "role": role,
-                                "sequence": sequence,
-                                "privilege": privilege,
-                            },
-                        ).scalar_one()
-                        assert actual == (
-                            table in owned[role] and privilege != "UPDATE"
-                        ), (role, sequence, privilege)
-                        checks += 1
-        print(json.dumps({"roles": len(owned), "permissionChecks": checks}))
+                checks += 1
+        for table, sequence in sequences:
+            for privilege in ("USAGE", "SELECT", "UPDATE"):
+                actual = connection.execute(
+                    text("SELECT has_sequence_privilege(:role,:sequence,:privilege)"),
+                    {
+                        "role": role,
+                        "sequence": sequence,
+                        "privilege": privilege,
+                    },
+                ).scalar_one()
+                assert actual == (
+                    table in owned[role] and privilege != "UPDATE"
+                ), (role, sequence, privilege)
+                checks += 1
+    return {"roles": len(owned), "permissionChecks": checks}
 
 
-if mode == "seed":
-    seed()
-elif mode == "fingerprints":
-    fingerprints()
-elif mode == "privileges":
-    privileges()
-else:
-    raise SystemExit("Use seed, fingerprints, or privileges")
-engine.dispose()
+def privileges(engine):
+    with engine.connect() as connection:
+        print(json.dumps(verify_privileges(connection)))
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode not in {"seed", "fingerprints", "privileges"}:
+        raise SystemExit("Use seed, fingerprints, or privileges")
+    engine = engine_for_fixture()
+    try:
+        if mode == "seed":
+            seed(engine)
+        elif mode == "fingerprints":
+            fingerprints(engine)
+        else:
+            privileges(engine)
+    finally:
+        engine.dispose()
+
+
+if __name__ == "__main__":
+    main()
