@@ -3,6 +3,8 @@
 import secrets
 from datetime import timedelta
 
+from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
+
 from cards_accounts.extensions import db
 from cards_accounts.models import PasswordResetToken, User
 from cards_accounts.auth_utils import hash_password
@@ -39,10 +41,16 @@ def reset_password_with_token(token, password):
         return False
     # Lock the user before rechecking the token: two valid links for one user
     # must not both succeed, including when consumed through different APIs.
-    user = User.query.filter_by(id=reset.user_id).with_for_update(of=User).first()
+    user = (
+        User.query.populate_existing()
+        .filter_by(id=reset.user_id)
+        .with_for_update(of=User)
+        .first()
+    )
     from cards_accounts.deletions import is_deleting
 
     if not user or is_deleting(user.id):
+        db.session.rollback()
         return False
     reset = (
         PasswordResetToken.query.populate_existing()
@@ -51,6 +59,7 @@ def reset_password_with_token(token, password):
         .first()
     )
     if not reset or reset.expires_at <= utcnow():
+        db.session.rollback()
         return False
     user.password_hash = hash_password(password)
     user.auth_version += 1
@@ -58,5 +67,9 @@ def reset_password_with_token(token, password):
         synchronize_session=False
     )
     AccountSession.query.filter_by(user_id=user.id).delete(synchronize_session=False)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except (StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        return False
     return True

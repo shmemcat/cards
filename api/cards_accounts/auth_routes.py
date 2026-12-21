@@ -226,23 +226,35 @@ def verify_email():
         return jsonify({"error": "Invalid or expired link"}), 400
 
     user = (
-        User.query.filter(User.verification_token.in_([hash_token(token), token]))
+        User.query.populate_existing()
+        .filter(User.verification_token.in_([hash_token(token), token]))
         .with_for_update(of=User)
         .first()
     )
     if not user or is_deleting(user.id):
+        db.session.rollback()
         return jsonify({"error": "Invalid or expired link"}), 400
     if (
         user.verification_expires is None
         or user.verification_expires <= utcnow()
     ):
+        db.session.rollback()
         return jsonify({"error": "Verification link expired"}), 400
 
     user.email_verified = True
     user.verification_token = None
     user.verification_expires = None
-    db.session.commit()
-    return jsonify({"message": "Email verified", "user": user.to_dict()}), 200
+    try:
+        db.session.commit()
+    except (StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        return jsonify({"error": "Invalid or expired link"}), 400
+    try:
+        user_payload = user.to_dict()
+    except (NoResultFound, StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        return jsonify({"error": "Invalid or expired link"}), 400
+    return jsonify({"message": "Email verified", "user": user_payload}), 200
 
 
 @auth_bp.route("/forgot-password", methods=["POST"])
@@ -553,6 +565,35 @@ VALID_PROFILE_ICONS = {
 }
 
 
+def _current_auth_credential(user_id):
+    auth_method = getattr(g, "current_auth_method", None)
+    if auth_method == "cookie":
+        current = request.environ.get("cards.session")
+        session_token_hash = None
+        if current is not None:
+            identity = inspect(current).identity
+            session_token_hash = identity[0] if identity else None
+        if not session_token_hash:
+            request.environ["cards.session"] = None
+            return None
+        return ("cookie", session_token_hash)
+    if auth_method == "jwt":
+        secret = current_app.config.get("JWT_SECRET")
+        auth = request.headers.get("Authorization", "")
+        if not secret or not auth.startswith("Bearer "):
+            return None
+        try:
+            payload = jwt.decode(auth[7:].strip(), secret, algorithms=["HS256"])
+            jwt_user_id = int(payload.get("sub"))
+            jwt_av = payload.get("av", 0)
+        except (jwt.InvalidTokenError, ValueError, TypeError, OverflowError):
+            return None
+        if jwt_user_id != user_id or type(jwt_av) is not int:
+            return None
+        return ("jwt", jwt_av)
+    return None
+
+
 @auth_bp.route("/profile", methods=["PATCH"])
 @require_jwt
 @limiter.limit("30 per minute")
@@ -582,32 +623,12 @@ def update_profile():
             return jsonify({"error": "Invalid email"}), 400
 
     user_id = g.current_user.id
-    auth_method = getattr(g, "current_auth_method", None)
-    session_token_hash = None
-    jwt_av = None
-    if auth_method == "cookie":
-        current = request.environ.get("cards.session")
-        if current is not None:
-            identity = inspect(current).identity
-            session_token_hash = identity[0] if identity else None
-        if not session_token_hash:
-            request.environ["cards.session"] = None
-            return jsonify({"error": "Authentication required"}), 401
-    elif auth_method == "jwt":
-        secret = current_app.config.get("JWT_SECRET")
-        auth = request.headers.get("Authorization", "")
-        if not secret or not auth.startswith("Bearer "):
-            return jsonify({"error": "Authentication required"}), 401
-        try:
-            payload = jwt.decode(auth[7:].strip(), secret, algorithms=["HS256"])
-            jwt_user_id = int(payload.get("sub"))
-            jwt_av = payload.get("av", 0)
-        except (jwt.InvalidTokenError, ValueError, TypeError, OverflowError):
-            return jsonify({"error": "Authentication required"}), 401
-        if jwt_user_id != user_id:
-            return jsonify({"error": "Authentication required"}), 401
-    else:
+    credential = _current_auth_credential(user_id)
+    if credential is None:
         return jsonify({"error": "Authentication required"}), 401
+    auth_method, auth_value = credential
+    session_token_hash = auth_value if auth_method == "cookie" else None
+    jwt_av = auth_value if auth_method == "jwt" else None
 
     changed = False
     email_changed = False
@@ -694,14 +715,36 @@ def delete_account():
     ok_p, password = _string_field(data, "password")
     if not ok_p or len(password) > MAX_PASSWORD_LEN:
         return jsonify({"error": "Password required"}), 400
-    return delete_user_account(g.current_user, password)
+    credential = _current_auth_credential(g.current_user.id)
+    if credential is None:
+        return jsonify({"error": "Authentication required"}), 401
+    auth_method, auth_value = credential
+    return delete_user_account(
+        g.current_user,
+        password,
+        session_token_hash=auth_value if auth_method == "cookie" else None,
+        jwt_auth_version=auth_value if auth_method == "jwt" else None,
+    )
 
 
-def delete_user_account(user, password):
+def delete_user_account(
+    user,
+    password,
+    *,
+    session_token_hash=None,
+    jwt_auth_version=None,
+):
     if not user:
         return jsonify({"error": "Authentication required"}), 401
     from cards_accounts.deletions import delete_account
 
-    result = delete_account(user.id, password)
+    result = delete_account(
+        user.id,
+        password,
+        session_token_hash=session_token_hash,
+        jwt_auth_version=jwt_auth_version,
+    )
+    if result.status_code == 401 and result.message == "Authentication required":
+        request.environ["cards.session"] = None
     key = "message" if result.deleted or result.status_code == 202 else "error"
     return jsonify({key: result.message}), result.status_code

@@ -7,7 +7,8 @@ import uuid
 
 from flask import current_app
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, NoResultFound
+from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 
 from cards_accounts.account_contracts import DeletionResult
 from cards_accounts.auth_utils import verify_password
@@ -54,17 +55,46 @@ def deleting_user_ids(user_ids):
     )
 
 
-def delete_account(user_id, password):
-    from cards_accounts.account_sessions import AccountSession
+def delete_account(
+    user_id,
+    password,
+    *,
+    session_token_hash=None,
+    jwt_auth_version=None,
+):
+    from cards_accounts.account_sessions import (
+        AccountSession,
+        is_active_session_for_user,
+    )
 
     if not isinstance(password, str) or not password:
         return DeletionResult(False, "Password required", 400)
-    user = User.query.filter_by(id=user_id).with_for_update().first()
-    if not user or not verify_password(password, user.password_hash):
-        return DeletionResult(False, "Incorrect password", 401)
-    job = DeletionRequest.query.filter_by(user_id=user_id).first()
-    if job is None:
-        job = DeletionRequest(user_id=user_id)
+    try:
+        user = (
+            User.query.populate_existing()
+            .filter_by(id=user_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if user is None or is_deleting(user_id) or not user.email_verified:
+            db.session.rollback()
+            return DeletionResult(False, "Authentication required", 401)
+        if session_token_hash is not None:
+            if not is_active_session_for_user(session_token_hash, user):
+                db.session.rollback()
+                return DeletionResult(False, "Authentication required", 401)
+        elif jwt_auth_version is not None:
+            if (
+                type(jwt_auth_version) is not int
+                or jwt_auth_version != user.auth_version
+            ):
+                db.session.rollback()
+                return DeletionResult(False, "Authentication required", 401)
+        if not verify_password(password, user.password_hash):
+            db.session.rollback()
+            return DeletionResult(False, "Incorrect password", 401)
+        job_id = uuid.uuid4().hex
+        job = DeletionRequest(id=job_id, user_id=user_id)
         db.session.add(job)
         user.auth_version += 1
         AccountSession.query.filter_by(user_id=user_id).delete(
@@ -74,13 +104,10 @@ def delete_account(user_id, password):
             synchronize_session=False
         )
         user.verification_token, user.verification_expires = None, None
-        try:
-            db.session.commit()
-        except IntegrityError:
-            db.session.rollback()
-            job = DeletionRequest.query.filter_by(user_id=user_id).one()
-    job_id = job.id
-    db.session.commit()  # No database lock or open read transaction during RPC.
+        db.session.commit()
+    except (IntegrityError, NoResultFound, StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        return DeletionResult(False, "Authentication required", 401)
     completed = process_deletion(job_id)
     return DeletionResult(
         completed,

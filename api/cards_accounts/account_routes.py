@@ -363,12 +363,22 @@ def delete_shared_account():
     user = session_user()
     if not user:
         return jsonify(error="Sign in to delete your account."), 401
+    current = current_session()
+    session_token_hash = None
+    if current is not None:
+        identity = inspect(current).identity
+        session_token_hash = identity[0] if identity else None
+    if not session_token_hash:
+        request.environ["cards.session"] = None
+        return jsonify(error="Sign in to delete your account."), 401
     data = body()
     password = field(data, "password")
     if not password or len(password) > 1024:
         return jsonify(error="Please enter your password."), 400
     # Revoke credentials, then wait for durable cleanup acknowledgements.
-    response = current_app.make_response(delete_user_account(user, password))
+    response = current_app.make_response(
+        delete_user_account(user, password, session_token_hash=session_token_hash)
+    )
     if response.status_code not in {200, 202}:
         return response
     request.environ["cards.session"] = None
@@ -425,7 +435,8 @@ def verify_email():
         return jsonify(error="This verification link is invalid or expired."), 400
     # Also accept existing Hearts verification links during the account transition.
     user = (
-        User.query.filter(User.verification_token.in_([hash_token(token), token]))
+        User.query.populate_existing()
+        .filter(User.verification_token.in_([hash_token(token), token]))
         .with_for_update(of=User)
         .first()
     )
@@ -435,13 +446,18 @@ def verify_email():
         or not user.verification_expires
         or user.verification_expires <= utcnow()
     ):
+        db.session.rollback()
         return jsonify(error="This verification link is invalid or expired."), 400
     user.email_verified, user.verification_token, user.verification_expires = (
         True,
         None,
         None,
     )
-    db.session.commit()
+    try:
+        db.session.commit()
+    except (StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        return jsonify(error="This verification link is invalid or expired."), 400
     return jsonify(message="Email verified. You can sign in now.")
 
 

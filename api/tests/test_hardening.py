@@ -7,7 +7,7 @@ import jwt
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm.exc import StaleDataError
+from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 
 from cards_accounts.account_sessions import AccountSession
 from cards_accounts.auth_utils import hash_password, verify_password
@@ -1057,3 +1057,392 @@ def test_legacy_patch_profile_cookie_rechecks_session_under_lock(
         persisted = db.session.get(User, user)
         assert persisted.email == "existing@example.test"
         assert persisted.profile_icon == "cat"
+
+
+def test_delete_account_reloads_stale_identity_map_user_under_lock(app, user):
+    from cards_accounts.deletions import delete_account
+
+    new_hash = hash_password("BrandNewPassword!999")
+    with app.app_context():
+        # Keep a strong reference to the ORM User in db.session's unexpired identity map.
+        cached = db.session.get(User, user)
+        assert cached is not None
+        old_hash = cached.password_hash
+        db.session.execute(
+            text(
+                "UPDATE users SET password_hash = :ph, auth_version = auth_version + 1 "
+                "WHERE id = :uid"
+            ),
+            {"ph": new_hash, "uid": user},
+        )
+        assert cached.password_hash == old_hash
+        result = delete_account(user, PASSWORD)
+        assert result.deleted is False
+        assert result.status_code == 401
+        assert DeletionRequest.query.filter_by(user_id=user).first() is None
+        assert db.session.get(User, user) is not None
+
+
+@pytest.mark.parametrize(
+    "race_kind",
+    [
+        "password_reset_stale_identity_map",
+        "password_hash_changed",
+        "logout",
+        "email_change_same_session",
+        "email_change_revoked_sessions",
+        "expired_session",
+        "deletion_request",
+        "user_deleted",
+        "stale_commit",
+        "object_deleted_commit",
+    ],
+)
+def test_account_delete_rejects_stale_identity_map_and_concurrent_revocation(
+    client, app, user, monkeypatch, race_kind
+):
+    from cards_accounts import account_routes
+
+    sign_in(client)
+    game_calls = []
+    monkeypatch.setattr(
+        "cards_accounts.deletions.call_game",
+        lambda *args, **kwargs: game_calls.append(args),
+    )
+
+    real_session_user = account_routes.session_user
+    new_hash = hash_password("ConcurrentResetPass!999")
+
+    def racing_session_user():
+        loaded = real_session_user()
+        assert loaded is not None
+        # loaded remains referenced in db.session's unexpired identity map.
+        if race_kind == "password_reset_stale_identity_map":
+            db.session.execute(
+                text(
+                    "UPDATE users SET password_hash = :ph, auth_version = auth_version + 1 "
+                    "WHERE id = :uid"
+                ),
+                {"ph": new_hash, "uid": loaded.id},
+            )
+            db.session.execute(
+                text("DELETE FROM account_sessions WHERE user_id = :uid"),
+                {"uid": loaded.id},
+            )
+        elif race_kind == "password_hash_changed":
+            db.session.execute(
+                text("UPDATE users SET password_hash = :ph WHERE id = :uid"),
+                {"ph": new_hash, "uid": loaded.id},
+            )
+        elif race_kind == "logout":
+            db.session.execute(
+                text("DELETE FROM account_sessions WHERE user_id = :uid"),
+                {"uid": loaded.id},
+            )
+        elif race_kind == "email_change_same_session":
+            db.session.execute(
+                text(
+                    "UPDATE users SET email_verified = 0, auth_version = auth_version + 1 "
+                    "WHERE id = :uid"
+                ),
+                {"uid": loaded.id},
+            )
+        elif race_kind == "email_change_revoked_sessions":
+            db.session.execute(
+                text(
+                    "UPDATE users SET email_verified = 0, auth_version = auth_version + 1 "
+                    "WHERE id = :uid"
+                ),
+                {"uid": loaded.id},
+            )
+            db.session.execute(
+                text("DELETE FROM account_sessions WHERE user_id = :uid"),
+                {"uid": loaded.id},
+            )
+        elif race_kind == "expired_session":
+            AccountSession.query.filter_by(user_id=loaded.id).update(
+                {"expires_at": utcnow() - timedelta(seconds=10)},
+                synchronize_session=False,
+            )
+        elif race_kind == "deletion_request":
+            db.session.add(DeletionRequest(user_id=loaded.id))
+            db.session.flush()
+        elif race_kind == "user_deleted":
+            db.session.execute(
+                text("DELETE FROM users WHERE id = :uid"), {"uid": loaded.id}
+            )
+        return loaded
+
+    monkeypatch.setattr(account_routes, "session_user", racing_session_user)
+
+    if race_kind in {"stale_commit", "object_deleted_commit"}:
+        real_commit = db.session.commit
+        failed_once = False
+
+        def failing_commit():
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                if race_kind == "stale_commit":
+                    raise StaleDataError("concurrently deleted")
+                raise ObjectDeletedError(None, "concurrently deleted")
+            return real_commit()
+
+        monkeypatch.setattr(db.session, "commit", failing_commit)
+
+    res = post(client, "delete", {"password": PASSWORD})
+    assert res.status_code == 401
+    assert game_calls == []
+    with app.app_context():
+        assert DeletionRequest.query.filter_by(user_id=user).first() is None
+        assert db.session.get(User, user) is not None
+
+
+@pytest.mark.parametrize(
+    "race_kind",
+    [
+        "logout",
+        "email_change",
+        "password_reset",
+        "expired_session",
+        "stale_commit",
+    ],
+)
+def test_legacy_delete_account_cookie_rejects_concurrent_revocation(
+    client, app, user, monkeypatch, race_kind
+):
+    from cards_accounts import jwt_utils
+
+    signed = sign_in(client)
+    csrf = signed.json["csrf_token"]
+    game_calls = []
+    monkeypatch.setattr(
+        "cards_accounts.deletions.call_game",
+        lambda *args, **kwargs: game_calls.append(args),
+    )
+    real_get_current_user = jwt_utils.get_current_user
+    new_hash = hash_password("LegacyCookieReset!999")
+
+    def racing_get_current_user():
+        ident = real_get_current_user()
+        assert ident is not None
+        if race_kind == "logout":
+            db.session.execute(
+                text("DELETE FROM account_sessions WHERE user_id = :uid"),
+                {"uid": ident.id},
+            )
+        elif race_kind == "email_change":
+            db.session.execute(
+                text(
+                    "UPDATE users SET email_verified = 0, auth_version = auth_version + 1 "
+                    "WHERE id = :uid"
+                ),
+                {"uid": ident.id},
+            )
+            db.session.execute(
+                text("DELETE FROM account_sessions WHERE user_id = :uid"),
+                {"uid": ident.id},
+            )
+        elif race_kind == "password_reset":
+            db.session.execute(
+                text(
+                    "UPDATE users SET password_hash = :ph, auth_version = auth_version + 1 "
+                    "WHERE id = :uid"
+                ),
+                {"ph": new_hash, "uid": ident.id},
+            )
+            db.session.execute(
+                text("DELETE FROM account_sessions WHERE user_id = :uid"),
+                {"uid": ident.id},
+            )
+        elif race_kind == "expired_session":
+            AccountSession.query.filter_by(user_id=ident.id).update(
+                {"expires_at": utcnow() - timedelta(seconds=10)},
+                synchronize_session=False,
+            )
+        return ident
+
+    monkeypatch.setattr(jwt_utils, "get_current_user", racing_get_current_user)
+
+    if race_kind == "stale_commit":
+        real_commit = db.session.commit
+        failed_once = False
+
+        def stale_commit():
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                raise StaleDataError("concurrently deleted")
+            return real_commit()
+
+        monkeypatch.setattr(db.session, "commit", stale_commit)
+
+    res = client.delete(
+        "/account",
+        json={"password": PASSWORD},
+        headers={"Origin": ORIGIN, "X-CSRF-Token": csrf},
+    )
+    assert res.status_code == 401
+    assert game_calls == []
+    with app.app_context():
+        assert DeletionRequest.query.filter_by(user_id=user).first() is None
+        assert db.session.get(User, user) is not None
+
+
+@pytest.mark.parametrize(
+    "race_kind",
+    [
+        "auth_version_bump",
+        "email_unverified",
+        "password_reset",
+        "deletion_request",
+        "user_deleted",
+        "stale_commit",
+    ],
+)
+def test_legacy_delete_account_jwt_rejects_concurrent_revocation(
+    client, app, user, monkeypatch, race_kind
+):
+    from cards_accounts import jwt_utils
+
+    game_calls = []
+    monkeypatch.setattr(
+        "cards_accounts.deletions.call_game",
+        lambda *args, **kwargs: game_calls.append(args),
+    )
+    real_get_current_user = jwt_utils.get_current_user
+    new_hash = hash_password("LegacyJwtReset!999")
+
+    def racing_get_current_user():
+        ident = real_get_current_user()
+        assert ident is not None
+        if race_kind == "auth_version_bump":
+            db.session.execute(
+                text("UPDATE users SET auth_version = auth_version + 1 WHERE id = :uid"),
+                {"uid": ident.id},
+            )
+        elif race_kind == "email_unverified":
+            db.session.execute(
+                text("UPDATE users SET email_verified = 0 WHERE id = :uid"),
+                {"uid": ident.id},
+            )
+        elif race_kind == "password_reset":
+            db.session.execute(
+                text(
+                    "UPDATE users SET password_hash = :ph, auth_version = auth_version + 1 "
+                    "WHERE id = :uid"
+                ),
+                {"ph": new_hash, "uid": ident.id},
+            )
+        elif race_kind == "deletion_request":
+            db.session.add(DeletionRequest(user_id=ident.id))
+            db.session.flush()
+        elif race_kind == "user_deleted":
+            db.session.execute(
+                text("DELETE FROM users WHERE id = :uid"), {"uid": ident.id}
+            )
+        return ident
+
+    monkeypatch.setattr(jwt_utils, "get_current_user", racing_get_current_user)
+
+    if race_kind == "stale_commit":
+        real_commit = db.session.commit
+        failed_once = False
+
+        def stale_commit():
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                raise StaleDataError("concurrently deleted")
+            return real_commit()
+
+        monkeypatch.setattr(db.session, "commit", stale_commit)
+
+    res = client.delete(
+        "/account",
+        json={"password": PASSWORD},
+        headers=_jwt_headers(user),
+    )
+    assert res.status_code == 401
+    assert game_calls == []
+    with app.app_context():
+        assert DeletionRequest.query.filter_by(user_id=user).first() is None
+        assert db.session.get(User, user) is not None
+
+
+def test_reset_password_with_token_reloads_stale_user_auth_version(app, user):
+    from cards_accounts.account_security import reset_password_with_token
+    from cards_accounts.models import PasswordResetToken
+
+    raw_token = "stale-av-reset-token-123"
+    with app.app_context():
+        db.session.add(
+            PasswordResetToken(
+                user_id=user,
+                token_hash=hash_token(raw_token),
+                expires_at=utcnow() + timedelta(hours=1),
+            )
+        )
+        db.session.commit()
+
+        # Keep User cached in db.session with auth_version=0 while DB advances to 5.
+        cached = db.session.get(User, user)
+        assert cached.auth_version == 0
+        db.session.execute(
+            text("UPDATE users SET auth_version = 5 WHERE id = :uid"),
+            {"uid": user},
+        )
+        assert reset_password_with_token(raw_token, "UpdatedPass!999") is True
+        persisted = db.session.get(User, user)
+        assert persisted.auth_version == 6
+
+
+@pytest.mark.parametrize("endpoint", ["/verify-email", "/account/verify-email"])
+def test_verify_email_reloads_stale_identity_map_user_under_lock(
+    client, app, user, monkeypatch, endpoint
+):
+    from cards_accounts import account_routes, auth_routes
+
+    raw_token = "stale-verify-token-123"
+    with app.app_context():
+        u = db.session.get(User, user)
+        u.email_verified = False
+        u.verification_token = hash_token(raw_token)
+        u.verification_expires = utcnow() + timedelta(hours=1)
+        db.session.commit()
+
+    stale_refs = []
+    if endpoint == "/verify-email":
+        real_body = auth_routes._json_body
+
+        def racing_body():
+            loaded = db.session.get(User, user)
+            stale_refs.append(loaded)
+            User.query.filter_by(id=user).update(
+                {"verification_expires": utcnow() - timedelta(minutes=5)},
+                synchronize_session=False,
+            )
+            return real_body()
+
+        monkeypatch.setattr(auth_routes, "_json_body", racing_body)
+        res = client.post(endpoint, json={"token": raw_token})
+    else:
+        real_body = account_routes.body
+
+        def racing_body():
+            loaded = db.session.get(User, user)
+            stale_refs.append(loaded)
+            User.query.filter_by(id=user).update(
+                {"verification_expires": utcnow() - timedelta(minutes=5)},
+                synchronize_session=False,
+            )
+            return real_body()
+
+        monkeypatch.setattr(account_routes, "body", racing_body)
+        res = post(client, "verify-email", {"token": raw_token})
+
+    assert res.status_code == 400
+    assert len(stale_refs) == 1
+    with app.app_context():
+        persisted = db.session.get(User, user)
+        assert persisted.email_verified is False
