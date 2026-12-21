@@ -397,3 +397,239 @@ test('public/account-client.js reuses cached CSRF token and falls back once on C
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+async function runDeleteDialogScenario(scenario) {
+  const dir = await mkdtemp(resolve(tmpdir(), 'cards-delete-dialog-'));
+  const saved = {
+    document: globalThis.document,
+    window: globalThis.window,
+    location: globalThis.location,
+    history: globalThis.history,
+    fetch: globalThis.fetch,
+    CustomEvent: globalThis.CustomEvent,
+  };
+  try {
+    const iconsUrl = pathToFileURL(resolve(root, 'public/profile-icons.js')).href;
+    const clientSrc = (await readFile(resolve(root, 'public/account-client.js'), 'utf8'))
+      .replace("'/profile-icons.js'", JSON.stringify(iconsUrl));
+    const clientPath = resolve(dir, 'account-client.mjs');
+    await writeFile(clientPath, clientSrc);
+
+    const accountSrc = (await readFile(resolve(root, 'public/account.js'), 'utf8'))
+      .replace("'/account-client.js'", JSON.stringify(pathToFileURL(clientPath).href))
+      .replace("'/profile-icons.js'", JSON.stringify(iconsUrl));
+    const accountPath = resolve(dir, 'account.mjs');
+    await writeFile(accountPath, accountSrc);
+
+    const makeEl = (tag = 'div') => {
+      const listeners = new Map();
+      const attrs = new Map();
+      const el = {
+        tagName: tag.toUpperCase(),
+        innerHTML: '',
+        textContent: '',
+        value: '',
+        disabled: false,
+        isConnected: true,
+        open: false,
+        closedCount: 0,
+        removedCount: 0,
+        dataset: {},
+        style: {},
+        classList: { toggle() {}, add() {} },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.get(k); },
+        addEventListener(type, fn) { (listeners.get(type) || listeners.set(type, []).get(type)).push(fn); },
+        dispatch(type, event = { preventDefault() {} }) {
+          for (const fn of listeners.get(type) || []) fn(event);
+        },
+        focus() {},
+        append() {},
+        showModal() { el.open = true; },
+        close() {
+          el.open = false;
+          el.closedCount += 1;
+          el.dispatch('close');
+        },
+        remove() {
+          el.isConnected = false;
+          el.removedCount += 1;
+        },
+        listeners,
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+      };
+      return el;
+    };
+
+    const h1 = makeEl('h1');
+    const status = makeEl('p');
+    const welcome = makeEl('p');
+    const iconPreviewLabel = makeEl('span');
+    const iconPreviewCircle = makeEl('button');
+    const pickerInner = makeEl('div');
+    const emailInput = makeEl('input');
+    const emailSaveBtn = makeEl('button');
+    const emailRow = makeEl('form');
+    const verificationStatus = makeEl('p');
+    const deleteAccountBtn = makeEl('button');
+    const logoutBtn = makeEl('button');
+    const loginForm = makeEl('form');
+    const content = makeEl('div');
+    content.querySelector = sel => ({
+      '#account-status': status,
+      '.account-welcome': welcome,
+      '.iconPreviewLabel': iconPreviewLabel,
+      '.iconPreviewCircle': iconPreviewCircle,
+      '.pickerInner': pickerInner,
+      '#profile-email': emailInput,
+      '.emailSaveBtn': emailSaveBtn,
+      '.emailRow': emailRow,
+      '.verificationStatus': verificationStatus,
+      '#delete-account': deleteAccountBtn,
+      '#logout': logoutBtn,
+      form: content.innerHTML.includes('<form') ? loginForm : null,
+    }[sel] || null);
+    content.querySelectorAll = () => [];
+
+    const navLabel = makeEl('span');
+    const navIcon = makeEl('span');
+    const navLink = makeEl('a');
+    navLink.querySelector = sel => (sel === 'span:last-child' ? navLabel : sel === '.user-icon' ? navIcon : null);
+
+    let createdDialog = null;
+    const dialogYes = makeEl('button');
+    const dialogNo = makeEl('button');
+    const dialogCancel = makeEl('button');
+    const dialogInput = makeEl('input');
+    const dialogStatus = makeEl('p');
+    const dialogForm = makeEl('form');
+
+    const windowListeners = new Map();
+    globalThis.CustomEvent = class CustomEvent {
+      constructor(type, init = {}) { this.type = type; this.detail = init.detail; }
+    };
+    globalThis.location = { search: '' };
+    globalThis.history = { replaceState() {} };
+    globalThis.window = {
+      addEventListener(type, fn) {
+        (windowListeners.get(type) || windowListeners.set(type, []).get(type)).push(fn);
+      },
+    };
+    globalThis.document = {
+      title: '',
+      body: { append() {} },
+      createElement(tag) {
+        if (tag !== 'dialog') return makeEl(tag);
+        const dialog = makeEl('dialog');
+        dialog.querySelector = sel => ({
+          '#delete-yes': dialogYes,
+          '#delete-no': dialogNo,
+          '#delete-cancel': dialogCancel,
+          input: dialogInput,
+          '#delete-status': dialogStatus,
+          form: dialogForm,
+        }[sel] || null);
+        dialog.querySelectorAll = () => [dialogInput, dialogCancel];
+        createdDialog = dialog;
+        return dialog;
+      },
+      getElementById: id => (id === 'account-content' ? content : null),
+      querySelector: sel => (sel === '#account h1' ? h1 : null),
+      querySelectorAll: sel => (sel === '.nav-account' ? [navLink] : []),
+      dispatchEvent() {},
+    };
+
+    const alice = {
+      id: '42',
+      name: 'Alice',
+      email: 'alice@example.test',
+      profile_icon: 'cat',
+      email_verified: true,
+    };
+    const bob = {
+      id: '99',
+      name: 'Bob',
+      email: 'bob@example.test',
+      profile_icon: 'dog',
+      email_verified: true,
+    };
+
+    let currentServerSession = { user: alice, csrf_token: 'alice-csrf' };
+    const deleteCalls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === '/api/account/session') {
+        return { ok: true, status: 200, json: async () => currentServerSession };
+      }
+      if (url === '/api/account/delete') {
+        deleteCalls.push(init.headers['X-CSRF-Token']);
+        if (init.headers['X-CSRF-Token'] !== currentServerSession.csrf_token) {
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({ code: 'CSRF_INVALID', error: 'Refresh' }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ user: null, csrf_token: 'post-delete-csrf', message: 'Account deleted.' }),
+        };
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    await import(`${pathToFileURL(accountPath).href}?t=${Date.now()}-${Math.random()}`);
+    assert.equal(navLabel.textContent, 'Alice');
+
+    // Open Delete Account dialog as Alice and advance to the password step.
+    deleteAccountBtn.dispatch('click');
+    assert.ok(createdDialog && createdDialog.open);
+    dialogYes.dispatch('click');
+    dialogInput.value = 'alice-secret-password';
+
+    const [onFocus] = windowListeners.get('focus') || [];
+    const [onDeleteSubmit] = dialogForm.listeners.get('submit') || [];
+    assert.ok(onFocus && onDeleteSubmit);
+
+    if (scenario === 'sign-out-focus') {
+      currentServerSession = { user: null, csrf_token: 'anon-csrf' };
+      await onFocus();
+      assert.equal(createdDialog.open, false);
+      assert.equal(createdDialog.isConnected, false);
+      assert.equal(navLabel.textContent, 'Guest');
+      // Even if a stale submit fires, it must not throw TypeError or delete anything.
+      await onDeleteSubmit({ preventDefault() {} });
+      assert.deepEqual(deleteCalls, []);
+      assert.doesNotMatch(dialogStatus.textContent, /TypeError|Cannot read/);
+      assert.match(dialogStatus.textContent, /Your account changed/);
+    } else if (scenario === 'switch-user-focus') {
+      currentServerSession = { user: bob, csrf_token: 'bob-csrf' };
+      await onFocus();
+      assert.equal(createdDialog.open, false);
+      assert.equal(createdDialog.isConnected, false);
+      assert.equal(navLabel.textContent, 'Bob');
+      // Even if a stale submit fires after refresh, expectedUserId stays Alice ('42'),
+      // so accountRequest refuses to post delete against Bob's session.
+      await onDeleteSubmit({ preventDefault() {} });
+      assert.deepEqual(deleteCalls, []);
+      assert.match(dialogStatus.textContent, /Your account changed/);
+    } else if (scenario === 'switch-user-no-focus') {
+      // Another tab switched to Bob without triggering focus here; Alice's cached CSRF
+      // fails with 403 CSRF_INVALID and refresh sees Bob ('99' !== '42'), aborting retry.
+      currentServerSession = { user: bob, csrf_token: 'bob-csrf' };
+      await onDeleteSubmit({ preventDefault() {} });
+      assert.deepEqual(deleteCalls, ['alice-csrf']);
+      assert.match(dialogStatus.textContent, /Your account changed/);
+    }
+  } finally {
+    Object.assign(globalThis, saved);
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test('public/account.js closes stale delete dialog on session change and preserves expectedUserId', async () => {
+  await runDeleteDialogScenario('sign-out-focus');
+  await runDeleteDialogScenario('switch-user-focus');
+  await runDeleteDialogScenario('switch-user-no-focus');
+});

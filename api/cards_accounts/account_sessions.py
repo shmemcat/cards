@@ -79,7 +79,8 @@ def current_session():
         or is_deleting(row.user_id)
         or not user.email_verified
         or not secrets.compare_digest(
-            row.credential_hash or "", fingerprint(user.password_hash)
+            (row.credential_hash or "").encode("utf-8"),
+            fingerprint(user.password_hash).encode("utf-8"),
         )
     )
     if row.expires_at <= now or invalid_user:
@@ -151,7 +152,7 @@ def valid_csrf(row):
         db.session.rollback()
         request.environ["cards.session"] = None
         return False
-    return secrets.compare_digest(expected, token)
+    return secrets.compare_digest(expected.encode("utf-8"), token.encode("utf-8"))
 
 
 def new_session(user=None):
@@ -174,10 +175,11 @@ def new_session(user=None):
             synchronize_session=False
         )
     raw = secrets.token_urlsafe(32)
+    csrf_token = secrets.token_urlsafe(32)
     row = AccountSession(
         token_hash=fingerprint(raw),
         user_id=user_id,
-        csrf_token=secrets.token_urlsafe(32),
+        csrf_token=csrf_token,
         credential_hash=credential_hash,
         created_at=now,
         last_seen_at=now,
@@ -190,6 +192,7 @@ def new_session(user=None):
         db.session.rollback()
         db.session.add(row)
         db.session.commit()
+    row._csrf_token = csrf_token
     request.environ["cards.session"] = row
     return row, raw
 
@@ -197,26 +200,27 @@ def new_session(user=None):
 def session_response(rotate=False, user=None):
     row = None if rotate else current_session()
     raw = None
-    if row is None:
-        row, raw = new_session(user)
-    else:
-        try:
-            if row.user_id:
-                now = utcnow()
-                if row.expires_at < now + SIGNED_IN_SESSION_TTL - SESSION_REFRESH_INTERVAL:
-                    row.expires_at = now + SIGNED_IN_SESSION_TTL
-                    db.session.commit()
-                    raw = request.cookies.get(cookie_name(), "")
-            _ = (row.user_id, row.csrf_token)
-        except (StaleDataError, ObjectDeletedError):
-            db.session.rollback()
-            request.environ["cards.session"] = None
-            row, raw = new_session()
-    user = db.session.get(User, row.user_id) if row.user_id else None
-    data = user.to_dict() if user else None
+    try:
+        if row is None:
+            row, raw = new_session(user)
+        elif row.user_id:
+            now = utcnow()
+            if row.expires_at < now + SIGNED_IN_SESSION_TTL - SESSION_REFRESH_INTERVAL:
+                row.expires_at = now + SIGNED_IN_SESSION_TTL
+                db.session.commit()
+                raw = request.cookies.get(cookie_name(), "")
+        user_id, csrf_token = row.user_id, row.csrf_token
+    except (StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        request.environ["cards.session"] = None
+        row, raw = new_session()
+        user_id = None
+        csrf_token = getattr(row, "_csrf_token", None) or row.csrf_token
+    account_user = db.session.get(User, user_id) if user_id else None
+    data = account_user.to_dict() if account_user else None
     if data:
         data["id"] = str(data["id"])
-    response = jsonify(user=data, csrf_token=row.csrf_token)
+    response = jsonify(user=data, csrf_token=csrf_token)
     if raw:
         response.set_cookie(
             cookie_name(),
@@ -225,7 +229,9 @@ def session_response(rotate=False, user=None):
             secure=current_app.config["CARDS_COOKIE_SECURE"],
             samesite="Lax",
             path="/",
-            max_age=SIGNED_IN_COOKIE_MAX_AGE if user else ANONYMOUS_COOKIE_MAX_AGE,
+            max_age=(
+                SIGNED_IN_COOKIE_MAX_AGE if account_user else ANONYMOUS_COOKIE_MAX_AGE
+            ),
         )
     response.headers["Cache-Control"] = "no-store"
     response.headers["Vary"] = "Cookie"

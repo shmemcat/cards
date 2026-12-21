@@ -25,7 +25,9 @@ def require_service(scope):
                 not principal
                 or len(token) > 1024
                 or not token.startswith("Bearer ")
-                or not secrets.compare_digest(token[7:], principal["token"])
+                or not secrets.compare_digest(
+                    token[7:].encode("utf-8"), principal["token"].encode("utf-8")
+                )
             ):
                 return jsonify(error="Unauthorized"), 401
             if scope not in principal["scopes"]:

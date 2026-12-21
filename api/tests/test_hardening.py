@@ -644,3 +644,177 @@ def test_utcnow_emits_no_deprecation_warnings():
     assert isinstance(now, datetime)
     assert now.tzinfo is None
     assert caught == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"card_back": {"game": "golf", "design": "ginkgo"}},
+        {"turn_sound": {"game": "golf", "enabled": True}},
+        {"profile_icon": "dog"},
+        {"email": "newaddr@example.test"},
+    ],
+)
+def test_account_profile_concurrent_user_deletion_returns_401(
+    client, app, user, monkeypatch, payload
+):
+    from cards_accounts import account_routes
+
+    sign_in(client)
+    real_session_user = account_routes.session_user
+    sent_emails = []
+    monkeypatch.setattr(
+        account_routes,
+        "send_account_email",
+        lambda *args, **kwargs: sent_emails.append(args),
+    )
+
+    def racing_session_user():
+        loaded = real_session_user()
+        assert loaded is not None
+        # Simulate another worker completing user deletion after session_user().
+        db.session.execute(
+            text("DELETE FROM users WHERE id = :uid"), {"uid": loaded.id}
+        )
+        return loaded
+
+    monkeypatch.setattr(account_routes, "session_user", racing_session_user)
+    res = post(client, "profile", payload)
+    assert res.status_code == 401
+    assert sent_emails == []
+
+
+def test_account_profile_concurrent_pending_deletion_blocks_writes_and_email(
+    client, app, user, monkeypatch
+):
+    from cards_accounts import account_routes
+    from cards_accounts.models import CardBackOption, TurnSoundOption
+
+    sign_in(client)
+    real_session_user = account_routes.session_user
+    sent_emails = []
+    monkeypatch.setattr(
+        account_routes,
+        "send_account_email",
+        lambda *args, **kwargs: sent_emails.append(args),
+    )
+
+    def racing_session_user():
+        loaded = real_session_user()
+        assert loaded is not None
+        # Simulate concurrent account deletion inserting a DeletionRequest.
+        db.session.add(DeletionRequest(user_id=loaded.id))
+        db.session.flush()
+        return loaded
+
+    monkeypatch.setattr(account_routes, "session_user", racing_session_user)
+    res = post(
+        client,
+        "profile",
+        {
+            "profile_icon": "dog",
+            "email": "deleting-race@example.test",
+            "card_back": {"game": "golf", "design": "ginkgo"},
+            "turn_sound": {"game": "golf", "enabled": True},
+        },
+    )
+    assert res.status_code == 401
+    assert sent_emails == []
+    with app.app_context():
+        persisted = db.session.get(User, user)
+        assert persisted.profile_icon == "cat"
+        assert persisted.email == "existing@example.test"
+        assert CardBackOption.query.filter_by(user_id=user).all() == []
+        assert TurnSoundOption.query.filter_by(user_id=user).all() == []
+
+
+def test_account_profile_handles_stale_data_error_on_commit(
+    client, app, user, monkeypatch
+):
+    from cards_accounts import account_routes
+
+    sign_in(client)
+    sent_emails = []
+    monkeypatch.setattr(
+        account_routes,
+        "send_account_email",
+        lambda *args, **kwargs: sent_emails.append(args),
+    )
+
+    real_commit = db.session.commit
+    failed_once = False
+
+    def stale_commit():
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise StaleDataError("concurrently deleted")
+        return real_commit()
+
+    monkeypatch.setattr(db.session, "commit", stale_commit)
+    res = post(client, "profile", {"profile_icon": "dog", "email": "stale@example.test"})
+    assert res.status_code == 401
+    assert sent_emails == []
+
+
+def test_login_handles_concurrent_session_revocation_after_new_session_commit(
+    client, app, user, monkeypatch
+):
+    from cards_accounts import account_sessions
+
+    real_new_session = account_sessions.new_session
+    revoked_once = False
+
+    def racing_new_session(u=None):
+        nonlocal revoked_once
+        row, raw = real_new_session(u)
+        if u is not None and not revoked_once:
+            revoked_once = True
+            # Simulate concurrent password reset / deletion revoking the freshly
+            # committed session right before session_response reads row.user_id.
+            db.session.execute(
+                text("DELETE FROM account_sessions WHERE user_id = :uid"),
+                {"uid": u.id},
+            )
+            db.session.commit()
+        return row, raw
+
+    monkeypatch.setattr(account_sessions, "new_session", racing_new_session)
+    res = post(
+        client,
+        "login",
+        {"username": "existing_player", "password": PASSWORD},
+    )
+    assert revoked_once is True
+    assert res.status_code == 200
+    assert res.json["user"] is None
+    assert res.json["csrf_token"]
+    assert "Set-Cookie" in res.headers
+
+
+def test_non_ascii_csrf_and_internal_bearer_tokens_return_clean_errors(
+    client, app, user
+):
+    sign_in(client)
+    res = client.post(
+        "/account/profile",
+        json={"profile_icon": "dog"},
+        headers={"Origin": ORIGIN, "X-CSRF-Token": "\xe9"},
+    )
+    assert res.status_code == 403
+    assert res.json["code"] == "CSRF_INVALID"
+
+    internal_res = client.post(
+        "/_internal/accounts/v1/session",
+        headers={"X-Cards-Service": "hearts", "Authorization": "Bearer \xe9"},
+    )
+    assert internal_res.status_code == 401
+    assert internal_res.json["error"] == "Unauthorized"
+
+    with app.app_context():
+        row = AccountSession.query.filter_by(user_id=user).one()
+        row.credential_hash = "non-ascii-\xe9"
+        db.session.commit()
+    session_res = client.get("/account/session")
+    assert session_res.status_code == 200
+    assert session_res.json["user"] is None

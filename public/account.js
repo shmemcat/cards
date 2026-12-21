@@ -9,6 +9,7 @@ let token = params.get('token') || '';
 let session;
 let busy = false;
 let iconPickerOpen = false;
+let activeDeleteDialog = null;
 // Keep recovery tokens out of browser history and referrers after reading the email link.
 if (params.has('token')) history.replaceState(null, '', '/user/');
 
@@ -43,13 +44,28 @@ async function updateProfile(data) {
   }
 }
 
+function closeDeleteDialog() {
+  const dialog = activeDeleteDialog;
+  if (!dialog) return;
+  activeDeleteDialog = null;
+  if (typeof dialog.close === 'function' && dialog.open !== false) dialog.close();
+  if (typeof dialog.remove === 'function') dialog.remove();
+}
+
 function showDeleteDialog() {
+  const expectedUserId = session?.user?.id ?? null;
+  if (!expectedUserId) return;
+  closeDeleteDialog();
   const dialog = document.createElement('dialog');
+  activeDeleteDialog = dialog;
   dialog.className = 'account-delete-dialog';
   dialog.setAttribute('aria-labelledby', 'delete-title');
   dialog.innerHTML = '<h2 id="delete-title">Delete Account</h2><p>Are you sure? This deletes your shared account and saved user data across Cards, Hearts, Euchre, Golf, and Hand &amp; Foot. This cannot be undone.</p><div class="account-actions"><button type="button" class="account-button account-button-danger" id="delete-yes">Yes</button><button type="button" class="account-button" id="delete-no">No</button></div>';
   document.body.append(dialog);
-  dialog.addEventListener('close', () => dialog.remove());
+  dialog.addEventListener('close', () => {
+    if (activeDeleteDialog === dialog) activeDeleteDialog = null;
+    dialog.remove();
+  });
   dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
   dialog.querySelector('#delete-no').addEventListener('click', () => dialog.close());
   dialog.querySelector('#delete-yes').addEventListener('click', () => {
@@ -59,6 +75,10 @@ function showDeleteDialog() {
     dialog.querySelector('form').addEventListener('submit', async event => {
       event.preventDefault();
       if (busy) return;
+      if (!expectedUserId) {
+        closeDeleteDialog();
+        return;
+      }
       const password = dialog.querySelector('input').value;
       if (!password) return;
       busy = true;
@@ -66,13 +86,16 @@ function showDeleteDialog() {
       controls.forEach(control => { control.disabled = true; });
       dialog.setAttribute('aria-busy', 'true');
       try {
-        session = await accountRequest('delete', { password }, session.user.id);
-        dialog.close();
+        session = await accountRequest('delete', { password }, expectedUserId);
+        closeDeleteDialog();
         paintAccount(session);
         view = 'login';
         render();
         notice(session.message || 'Account deleted.');
-      } catch (error) { dialog.querySelector('#delete-status').textContent = error.message; }
+      } catch (error) {
+        const deleteStatus = dialog.querySelector('#delete-status');
+        if (deleteStatus) deleteStatus.textContent = error.message;
+      }
       finally { busy = false; controls.forEach(control => { control.disabled = false; }); dialog.setAttribute('aria-busy', 'false'); }
     });
   });
@@ -134,6 +157,7 @@ function render() {
     renderSignedIn();
     return;
   }
+  closeDeleteDialog();
   const titles = { login: 'Sign in', register: 'Create account', recover: 'Reset password', reset: 'New password', verify: 'Verify email', resend: 'Resend verification' };
   let fields = '';
   let action = '';
@@ -219,10 +243,11 @@ async function refresh() {
   if (busy) return;
   try {
     const next = await getSession();
-    const identityChanged = session && session.user?.id !== next.user?.id;
+    const identityChanged = Boolean(session && session.user?.id !== next.user?.id);
     const profileChanged = session?.user && next.user && (session.user.profile_icon !== next.user.profile_icon || session.user.email !== next.user.email);
     session = next;
     paintAccount(session);
+    if (identityChanged || !next.user) closeDeleteDialog();
     if (!content.querySelector('form') || identityChanged || profileChanged) render();
   } catch (error) {
     if (!session) {

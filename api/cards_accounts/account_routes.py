@@ -10,7 +10,8 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 from flask import Blueprint, current_app, jsonify, request
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, NoResultFound
+from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 from sqlalchemy import MetaData, Table, inspect, select
 from cards_accounts.deletions import is_deleting
 
@@ -160,6 +161,7 @@ def update_account_profile():
     user = session_user()
     if not user:
         return jsonify(error="Sign in to customize your profile."), 401
+    user_id = user.id
     data = body()
     if not any(
         key in data for key in ("profile_icon", "email", "turn_sound", "card_back")
@@ -220,46 +222,12 @@ def update_account_profile():
             jsonify(error="Choose a valid game, indicator sound, and volume."),
             400,
         )
-    icon = field(data, "profile_icon").strip()
-    if "profile_icon" in data and icon not in VALID_PROFILE_ICONS:
-        return jsonify(error="Choose a valid profile icon."), 400
-    email = field(data, "email").strip().lower()
-    if "email" in data and (len(email) > 255 or not _validate_email(email)):
-        return jsonify(error="Enter a valid email address."), 400
-    if "email" in data:
-        existing = User.query.filter_by(email=email).first()
-        if existing and existing.id != user.id:
-            return jsonify(error="That email is already registered."), 409
-    email_changed = "email" in data and email != user.email
-    if "profile_icon" in data:
-        user.profile_icon = icon
-    if card_back is not None:
-        User.query.filter_by(id=user.id).with_for_update().one()
-        table = (
-            CardBackOption.__table__
-            if "display_mode" in card_back_cols
-            else Table(
-                "account_card_backs", MetaData(), autoload_with=db.session.connection()
-            )
-        )
-        condition = (table.c.user_id == user.id) & (table.c.game == card_back["game"])
-        values = {
-            column: card_back[key]
-            for key, column in (("design", "design"), ("display", "display_mode"))
-            if key in card_back
-        }
-        if db.session.execute(select(table.c.user_id).where(condition)).first():
-            db.session.execute(table.update().where(condition).values(**values))
-        else:
-            values.setdefault("design", DEFAULT_CARD_BACKS[card_back["game"]])
-            db.session.execute(
-                table.insert().values(user_id=user.id, game=card_back["game"], **values)
-            )
+    turn_sound_cols = None
     if turn_sound is not None:
-        columns = table_columns("account_turn_sound_options")
-        if columns is None or (
+        turn_sound_cols = table_columns("account_turn_sound_options")
+        if turn_sound_cols is None or (
             {"sound", "volume"} & turn_sound.keys()
-            and not {"sound", "volume"} <= columns
+            and not {"sound", "volume"} <= turn_sound_cols
         ):
             return (
                 jsonify(
@@ -267,45 +235,103 @@ def update_account_profile():
                 ),
                 503,
             )
-        # Serialize first-time option creation for concurrent tabs on PostgreSQL.
-        User.query.filter_by(id=user.id).with_for_update().one()
-        # Use the full model table in steady state; reflect only during pre-upgrade partial schemas.
-        table = (
-            TurnSoundOption.__table__
-            if {"sound", "volume"} <= columns
-            else Table(
-                "account_turn_sound_options",
-                MetaData(),
-                autoload_with=db.session.connection(),
-            )
+    icon = field(data, "profile_icon").strip()
+    if "profile_icon" in data and icon not in VALID_PROFILE_ICONS:
+        return jsonify(error="Choose a valid profile icon."), 400
+    email = field(data, "email").strip().lower()
+    if "email" in data and (len(email) > 255 or not _validate_email(email)):
+        return jsonify(error="Enter a valid email address."), 400
+    token = None
+    email_changed = False
+    try:
+        # Serialize profile/option writes and re-check deletion state under the user lock.
+        user = (
+            User.query.populate_existing()
+            .filter_by(id=user_id)
+            .with_for_update()
+            .one_or_none()
         )
-        condition = (table.c.user_id == user.id) & (table.c.game == turn_sound["game"])
-        values = {
-            key: turn_sound[key]
-            for key in ("enabled", "sound", "volume")
-            if key in turn_sound
-        }
-        if db.session.execute(select(table.c.user_id).where(condition)).first():
-            db.session.execute(table.update().where(condition).values(**values))
-        else:
-            db.session.execute(
-                table.insert().values(
-                    user_id=user.id, game=turn_sound["game"], **values
+        if user is None or is_deleting(user_id):
+            db.session.rollback()
+            request.environ["cards.session"] = None
+            return jsonify(error="Sign in to customize your profile."), 401
+        if "email" in data:
+            existing = User.query.filter_by(email=email).first()
+            if existing and existing.id != user.id:
+                db.session.rollback()
+                return jsonify(error="That email is already registered."), 409
+        email_changed = "email" in data and email != user.email
+        if "profile_icon" in data:
+            user.profile_icon = icon
+        if card_back is not None:
+            table = (
+                CardBackOption.__table__
+                if "display_mode" in card_back_cols
+                else Table(
+                    "account_card_backs",
+                    MetaData(),
+                    autoload_with=db.session.connection(),
                 )
             )
-    token = None
-    if email_changed:
-        current = current_session()
-        keep = None
-        if current is not None:
-            identity = inspect(current).identity
-            keep = identity[0] if identity else None
-        token = change_email(user, email, keep_session=keep)
-    try:
+            condition = (table.c.user_id == user.id) & (
+                table.c.game == card_back["game"]
+            )
+            values = {
+                column: card_back[key]
+                for key, column in (("design", "design"), ("display", "display_mode"))
+                if key in card_back
+            }
+            if db.session.execute(select(table.c.user_id).where(condition)).first():
+                db.session.execute(table.update().where(condition).values(**values))
+            else:
+                values.setdefault("design", DEFAULT_CARD_BACKS[card_back["game"]])
+                db.session.execute(
+                    table.insert().values(
+                        user_id=user.id, game=card_back["game"], **values
+                    )
+                )
+        if turn_sound is not None:
+            # Use the full model table in steady state; reflect only during pre-upgrade partial schemas.
+            table = (
+                TurnSoundOption.__table__
+                if {"sound", "volume"} <= turn_sound_cols
+                else Table(
+                    "account_turn_sound_options",
+                    MetaData(),
+                    autoload_with=db.session.connection(),
+                )
+            )
+            condition = (table.c.user_id == user.id) & (
+                table.c.game == turn_sound["game"]
+            )
+            values = {
+                key: turn_sound[key]
+                for key in ("enabled", "sound", "volume")
+                if key in turn_sound
+            }
+            if db.session.execute(select(table.c.user_id).where(condition)).first():
+                db.session.execute(table.update().where(condition).values(**values))
+            else:
+                db.session.execute(
+                    table.insert().values(
+                        user_id=user.id, game=turn_sound["game"], **values
+                    )
+                )
+        if email_changed:
+            current = current_session()
+            keep = None
+            if current is not None:
+                identity = inspect(current).identity
+                keep = identity[0] if identity else None
+            token = change_email(user, email, keep_session=keep)
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
         return jsonify(error="That email is already registered."), 409
+    except (NoResultFound, StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        request.environ["cards.session"] = None
+        return jsonify(error="Sign in to customize your profile."), 401
     if token:
         send_account_email(user, token, "verify")
     response = session_response(rotate=email_changed)
