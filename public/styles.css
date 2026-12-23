@@ -247,9 +247,9 @@ h1 {
   --game-shine-hover: hsla(332, 45%, 76%, .6);
 }
 [data-theme="light"] .game-euchre {
-  --game-panel: #efebe6;
+  --game-panel: #eaeff6;
   --game-text: #1c283b;
-  --game-logo: #d9d0c4;
+  --game-logo: #a3b6cd;
   --game-button-hover: #b78185;
   --game-button-shadow: #ad747d4d;
   --game-button-shadow-hover: #8b57615c;
@@ -460,9 +460,9 @@ footer {
   --game-shine-hover: color-mix(in srgb, var(--game-button-hover) 45%, #fff);
 }
 [data-theme="light"] .game-handandfoot {
-  --game-panel: #f1e7d8;
+  --game-panel: #f3e6e9;
   --game-text: #613a43;
-  --game-logo: #cfb7b5;
+  --game-logo: #c6a2ac;
 }
 :root:not([data-theme="light"]) .game-handandfoot {
   --game-button-hover: #aa7d7b;
