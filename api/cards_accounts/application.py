@@ -20,6 +20,8 @@ def create_app(config=None):
         MAX_CONTENT_LENGTH=64 * 1024,
         JWT_SECRET=os.environ.get("JWT_SECRET", ""),
         CARDS_PUBLIC_URL=os.environ.get("CARDS_PUBLIC_URL", ""),
+        CARDS_COOKIE_DOMAIN=os.environ.get("CARDS_COOKIE_DOMAIN", ""),
+        CARDS_EXTRA_ORIGINS=os.environ.get("CARDS_EXTRA_ORIGINS", ""),
         CORS_ORIGINS=os.environ.get(
             "CORS_ORIGINS",
             "http://localhost:3000,http://localhost:3001,http://localhost:3002",
@@ -66,6 +68,21 @@ def create_app(config=None):
     app.config["CARDS_PUBLIC_URL"] = public.geturl()
     app.config["CARDS_ACCOUNT_ENABLED"] = bool(public.geturl())
     app.config["CARDS_COOKIE_SECURE"] = public.scheme == "https"
+    cookie_domain = (app.config.get("CARDS_COOKIE_DOMAIN") or "").strip().lower()
+    if cookie_domain:
+        bare_domain = cookie_domain.lstrip(".")
+        if (
+            not bare_domain
+            or "." not in bare_domain
+            or any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789-." for ch in bare_domain)
+        ):
+            raise ValueError("CARDS_COOKIE_DOMAIN must be a valid domain (e.g. .shmem.dev).")
+        if public.hostname and public.hostname not in {"localhost", "127.0.0.1"}:
+            if public.hostname != bare_domain and not public.hostname.endswith("." + bare_domain):
+                raise ValueError("CARDS_COOKIE_DOMAIN must match CARDS_PUBLIC_URL.")
+        app.config["CARDS_COOKIE_DOMAIN"] = cookie_domain
+    else:
+        app.config["CARDS_COOKIE_DOMAIN"] = ""
     hops = app.config["TRUSTED_PROXY_HOPS"]
     if not 0 <= hops <= 3:
         raise ValueError("TRUSTED_PROXY_HOPS must be between 0 and 3")

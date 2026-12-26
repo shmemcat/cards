@@ -23,6 +23,7 @@ const apiTargets = {
   golf: process.env.GOLF_API_TARGET ? new URL(process.env.GOLF_API_TARGET) : null,
   handandfoot: process.env.HANDANDFOOT_API_TARGET ? new URL(process.env.HANDANDFOOT_API_TARGET) : null,
   blackjack: process.env.BLACKJACK_API_TARGET ? new URL(process.env.BLACKJACK_API_TARGET) : null,
+  score: process.env.SCORE_API_TARGET ? new URL(process.env.SCORE_API_TARGET) : null,
   legacy: process.env.CARDS_DISABLE_LEGACY_SOCKET === '1' ? null : new URL(process.env.CARDS_LEGACY_API_TARGET || accountApi),
 };
 for (const target of Object.values(apiTargets)) {
@@ -34,6 +35,7 @@ const targets = {
   golf: new URL(process.env.GOLF_LOCAL_URL || 'http://localhost:3003/'),
   'hand-and-foot': new URL(process.env.HANDANDFOOT_LOCAL_URL || 'http://localhost:3004/'),
   blackjack: new URL(process.env.BLACKJACK_LOCAL_URL || 'http://localhost:3005/'),
+  score: new URL(process.env.SCORE_LOCAL_URL || 'http://localhost:3006/'),
 };
 for (const target of Object.values(targets)) {
   if (!['http:', 'https:'].includes(target.protocol)) throw new Error('Game URLs must use HTTP or HTTPS.');
@@ -149,7 +151,7 @@ server.on('upgrade', (req, client, head) => {
   let incoming;
   try { incoming = new URL(req.url, 'http://localhost'); }
   catch { client.destroy(); return; }
-  if (!/^\/(?:hearts\/|euchre\/|golf\/|hand-and-foot\/|blackjack\/)?socket\.io\/?$/.test(incoming.pathname)) {
+  if (!/^\/(?:hearts\/|euchre\/|golf\/|hand-and-foot\/|blackjack\/|score\/)?socket\.io\/?$/.test(incoming.pathname)) {
     client.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
     return;
   }

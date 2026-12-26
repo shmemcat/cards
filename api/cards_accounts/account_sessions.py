@@ -52,11 +52,25 @@ def fingerprint(value):
 
 
 def cookie_name():
-    return current_app.config.get("CARDS_COOKIE_NAME") or (
-        "__Host-cards_session"
-        if current_app.config["CARDS_COOKIE_SECURE"]
-        else "cards_session"
-    )
+    if current_app.config.get("CARDS_COOKIE_NAME"):
+        return current_app.config["CARDS_COOKIE_NAME"]
+    if current_app.config["CARDS_COOKIE_SECURE"]:
+        if current_app.config.get("CARDS_COOKIE_DOMAIN"):
+            return "__Secure-cards_session"
+        return "__Host-cards_session"
+    return "cards_session"
+
+
+def _read_session_cookie():
+    raw = request.cookies.get(cookie_name(), "")
+    if (
+        not raw
+        and not current_app.config.get("CARDS_COOKIE_NAME")
+        and current_app.config["CARDS_COOKIE_SECURE"]
+        and current_app.config.get("CARDS_COOKIE_DOMAIN")
+    ):
+        raw = request.cookies.get("__Host-cards_session", "")
+    return raw
 
 
 def current_session():
@@ -65,7 +79,7 @@ def current_session():
     request.environ["cards.session"] = None
     if not current_app.config.get("CARDS_ACCOUNT_ENABLED"):
         return None
-    raw = request.cookies.get(cookie_name(), "")
+    raw = _read_session_cookie()
     if not raw or len(raw) > 128:
         return None
     row = db.session.get(AccountSession, fingerprint(raw))
@@ -141,6 +155,13 @@ def valid_origin():
     origin = request.headers.get("Origin")
     public = urlsplit(current_app.config["CARDS_PUBLIC_URL"])
     allowed = {f"{public.scheme}://{public.netloc}"}
+    extra = current_app.config.get("CARDS_EXTRA_ORIGINS", "")
+    if isinstance(extra, str):
+        extra = extra.split(",")
+    for value in extra or ():
+        parsed = urlsplit(str(value).strip().rstrip("/"))
+        if parsed.scheme == "https" and parsed.netloc and not parsed.path:
+            allowed.add(f"{parsed.scheme}://{parsed.netloc}")
     if public.hostname in {"localhost", "127.0.0.1"}:
         allowed.update(
             f"http://{host}:{port}"
@@ -234,7 +255,7 @@ def session_response(rotate=False, user=None, user_data=None):
             if row.expires_at < now + SIGNED_IN_SESSION_TTL - SESSION_REFRESH_INTERVAL:
                 row.expires_at = now + SIGNED_IN_SESSION_TTL
                 db.session.commit()
-                raw = request.cookies.get(cookie_name(), "")
+                raw = _read_session_cookie()
         user_id, csrf_token = row.user_id, row.csrf_token
     except (StaleDataError, ObjectDeletedError):
         db.session.rollback()
@@ -263,9 +284,7 @@ def session_response(rotate=False, user=None, user_data=None):
         data["id"] = str(data["id"])
     response = jsonify(user=data, csrf_token=csrf_token)
     if raw:
-        response.set_cookie(
-            cookie_name(),
-            raw,
+        cookie_kwargs = dict(
             httponly=True,
             secure=current_app.config["CARDS_COOKIE_SECURE"],
             samesite="Lax",
@@ -274,6 +293,10 @@ def session_response(rotate=False, user=None, user_data=None):
                 SIGNED_IN_COOKIE_MAX_AGE if data else ANONYMOUS_COOKIE_MAX_AGE
             ),
         )
+        domain = current_app.config.get("CARDS_COOKIE_DOMAIN") or None
+        if domain:
+            cookie_kwargs["domain"] = domain
+        response.set_cookie(cookie_name(), raw, **cookie_kwargs)
     response.headers["Cache-Control"] = "no-store"
     response.headers["Vary"] = "Cookie"
     return response

@@ -1,12 +1,16 @@
 // The optional game targets activate split routing; defaults retain the combined API.
 export function apiDestination(
   incoming,
-  { accounts, hearts = accounts, euchre = accounts, golf = null, handandfoot = null, blackjack = null, legacy = accounts }
+  { accounts, hearts = accounts, euchre = accounts, golf = null, handandfoot = null, blackjack = null, score = null, legacy = accounts }
 ) {
   let target = accounts,
     path;
   const value = incoming.pathname;
-  if (value.startsWith('/api/blackjack/') || /^\/blackjack\/socket\.io\/?$/.test(value)) {
+  if (value.startsWith('/api/score/') || /^\/score\/socket\.io\/?$/.test(value)) {
+    if (!score) return { unavailable: true };
+    target = score;
+    path = value;
+  } else if (value.startsWith('/api/blackjack/') || /^\/blackjack\/socket\.io\/?$/.test(value)) {
     if (!blackjack) return { unavailable: true };
     target = blackjack;
     path = value;

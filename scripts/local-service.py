@@ -3,11 +3,11 @@
 import sys
 
 role, settings_path, operation = sys.argv[1:]
-if role not in {"accounts", "hearts", "euchre", "golf", "handandfoot", "blackjack"} or operation not in {
+if role not in {"accounts", "hearts", "euchre", "golf", "handandfoot", "blackjack", "score"} or operation not in {
     "migrate",
     "serve",
 }:
-    raise SystemExit("Use accounts/hearts/euchre/golf/handandfoot/blackjack and migrate/serve")
+    raise SystemExit("Use accounts/hearts/euchre/golf/handandfoot/blackjack/score and migrate/serve")
 
 import json
 import os
@@ -29,7 +29,7 @@ if (
 settings = json.loads(settings_file.read_text(encoding="utf-8"))
 if settings.get("version") != 1:
     raise RuntimeError("Unsupported local stack settings")
-database = (directory / (role + ".sqlite" if role in {"golf", "handandfoot", "blackjack"} else "state.sqlite")).resolve()
+database = (directory / (role + ".sqlite" if role in {"golf", "handandfoot", "blackjack", "score"} else "state.sqlite")).resolve()
 if database.parent != directory:
     raise RuntimeError("Refusing a database outside the isolated stack directory")
 paths = {
@@ -39,6 +39,7 @@ paths = {
     "golf": root.parent / "golf/api",
     "handandfoot": root.parent / "handandfoot/api",
     "blackjack": root.parent / "blackjack/api",
+    "score": root.parent / "score/api",
 }
 sys.path.insert(0, str(paths[role]))
 origin = f"http://localhost:{settings['ports']['gateway']}"
@@ -47,6 +48,8 @@ if os.environ.get("CARDS_DEV_HANDANDFOOT") == "1":
     games += ("handandfoot",)
 if os.environ.get("CARDS_DEV_BLACKJACK") == "1":
     games += ("blackjack",)
+if os.environ.get("CARDS_DEV_SCORE") == "1":
+    games += ("score",)
 config = {
     "SQLALCHEMY_DATABASE_URI": "sqlite:///" + database.as_posix(),
     "CARDS_PUBLIC_URL": origin,
@@ -100,7 +103,7 @@ else:
 
     package = role + "_server"
     create_app = importlib.import_module(package).create_app
-    db = importlib.import_module(package + (".models" if role in {"handandfoot", "blackjack"} else ".extensions")).db
+    db = importlib.import_module(package + (".models" if role in {"handandfoot", "blackjack", "score"} else ".extensions")).db
     upgrade_schema = db.create_all if role == "handandfoot" else importlib.import_module(package + ".schema").upgrade_schema
     if role == "blackjack":
         os.environ["CARDS_ACCOUNTS_URL"] = f"http://127.0.0.1:{settings['ports']['accounts']}"
@@ -135,6 +138,7 @@ else:
                     "SESSION_COOKIE_NAME": f"handandfoot_session_{settings['ports']['handandfoot']}",
                     "DEVELOPMENT_FIXTURES": True, "CARDS_COOKIE_SECURE": False,
                     "ALLOWED_ORIGINS": config["CORS_ORIGINS"]} if role == "handandfoot" else {}),
+                **({"SCORE_PUBLIC_URL": "http://localhost:3006", "AUTO_CREATE_SCHEMA": False, "REQUIRE_ACCOUNTS": True} if role == "score" else {}),
             }
         )
 
@@ -172,7 +176,7 @@ else:
         original = provider._call
 
         def outside_gate(*args, **kwargs):
-            if role == "handandfoot":
+            if role in {"handandfoot", "score"}:
                 assert not app.extensions["room_lock"]._is_owned()
             elif role == "blackjack":
                 assert not app.extensions["blackjack_runtime"].lock._is_owned()
