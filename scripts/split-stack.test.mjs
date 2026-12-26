@@ -65,6 +65,19 @@ test('Hand & Foot routes only to its own host and preserves socket queries', () 
   }
 });
 
+test('Blackjack routes only to its own host and preserves socket queries', () => {
+  const accounts = new URL('http://accounts.invalid:5001');
+  const blackjack = new URL('http://blackjack.invalid:5105');
+  for (const path of ['/api/blackjack/session', '/api/blackjack/rooms/ABCDEF', '/blackjack/socket.io/', '/blackjack/socket.io']) {
+    const incoming = new URL(path + '?EIO=4&transport=polling', 'http://localhost');
+    const destination = apiDestination(incoming, { accounts, blackjack });
+    assert.equal(destination.host, blackjack.host);
+    assert.equal(destination.pathname, path);
+    assert.equal(destination.search, incoming.search);
+    assert(apiDestination(incoming, { accounts }).unavailable);
+  }
+});
+
 test('split configuration rejects inherited database and service secrets', async () => {
   const clean = isolatedEnvironment({
     PATH: 'keep',

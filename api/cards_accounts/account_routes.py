@@ -243,7 +243,7 @@ def update_account_profile():
     turn_sound = data.get("turn_sound")
     if "turn_sound" in data and (
         not isinstance(turn_sound, dict)
-        or turn_sound.get("game") not in ("golf", "euchre", "hearts")
+        or turn_sound.get("game") not in ("golf", "euchre", "hearts", "blackjack")
         or not ({"enabled", "sound", "volume"} & turn_sound.keys())
         or bool(turn_sound.keys() - {"game", "enabled", "sound", "volume"})
         or ("enabled" in turn_sound and type(turn_sound["enabled"]) is not bool)

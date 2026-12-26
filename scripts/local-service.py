@@ -3,15 +3,11 @@
 import sys
 
 role, settings_path, operation = sys.argv[1:]
-if role not in {"accounts", "hearts", "euchre", "golf", "handandfoot"} or operation not in {
+if role not in {"accounts", "hearts", "euchre", "golf", "handandfoot", "blackjack"} or operation not in {
     "migrate",
     "serve",
 }:
-    raise SystemExit("Use accounts/hearts/euchre/golf and migrate/serve")
-if role in {"hearts", "euchre"}:
-    import eventlet
-
-    eventlet.monkey_patch()
+    raise SystemExit("Use accounts/hearts/euchre/golf/handandfoot/blackjack and migrate/serve")
 
 import json
 import os
@@ -33,7 +29,7 @@ if (
 settings = json.loads(settings_file.read_text(encoding="utf-8"))
 if settings.get("version") != 1:
     raise RuntimeError("Unsupported local stack settings")
-database = (directory / (role + ".sqlite" if role in {"golf", "handandfoot"} else "state.sqlite")).resolve()
+database = (directory / (role + ".sqlite" if role in {"golf", "handandfoot", "blackjack"} else "state.sqlite")).resolve()
 if database.parent != directory:
     raise RuntimeError("Refusing a database outside the isolated stack directory")
 paths = {
@@ -42,12 +38,15 @@ paths = {
     "euchre": root.parent / "euchre/api",
     "golf": root.parent / "golf/api",
     "handandfoot": root.parent / "handandfoot/api",
+    "blackjack": root.parent / "blackjack/api",
 }
 sys.path.insert(0, str(paths[role]))
 origin = f"http://localhost:{settings['ports']['gateway']}"
 games = ("hearts", "euchre", "golf") if os.environ.get("CARDS_DEV_GOLF") == "1" else ("hearts", "euchre")
 if os.environ.get("CARDS_DEV_HANDANDFOOT") == "1":
     games += ("handandfoot",)
+if os.environ.get("CARDS_DEV_BLACKJACK") == "1":
+    games += ("blackjack",)
 config = {
     "SQLALCHEMY_DATABASE_URI": "sqlite:///" + database.as_posix(),
     "CARDS_PUBLIC_URL": origin,
@@ -101,24 +100,43 @@ else:
 
     package = role + "_server"
     create_app = importlib.import_module(package).create_app
-    db = importlib.import_module(package + (".models" if role == "handandfoot" else ".extensions")).db
+    db = importlib.import_module(package + (".models" if role in {"handandfoot", "blackjack"} else ".extensions")).db
     upgrade_schema = db.create_all if role == "handandfoot" else importlib.import_module(package + ".schema").upgrade_schema
-    app = create_app(
-        {
-            **config,
-            "CARDS_ACCOUNTS_URL": f"http://127.0.0.1:{settings['ports']['accounts']}",
-            "CARDS_SERVICE_ID": role + "-game",
-            "CARDS_SERVICE_TOKEN": settings["read"][role],
-            "GAME_ACCOUNT_TOKENS": {role: settings["callbacks"][role]},
-            **({"SECRET_KEY": settings["golfSecret"], "START_GOLF_WORKER": operation == "serve"} if role == "golf" else {}),
-            **({"SECRET_KEY": settings["handandfootSecret"], "START_WORKER": operation == "serve",
-                # Full-match rehearsals may shorten bot pauses; rules and deals stay unchanged.
-                "BOT_INTERVAL": settings.get("handandfootBotInterval", .65),
-                "SESSION_COOKIE_NAME": f"handandfoot_session_{settings['ports']['handandfoot']}",
-                "DEVELOPMENT_FIXTURES": True, "CARDS_COOKIE_SECURE": False,
-                "ALLOWED_ORIGINS": config["CORS_ORIGINS"]} if role == "handandfoot" else {}),
-        }
-    )
+    if role == "blackjack":
+        os.environ["CARDS_ACCOUNTS_URL"] = f"http://127.0.0.1:{settings['ports']['accounts']}"
+        os.environ["CARDS_SERVICE_ID"] = "blackjack-game"
+        os.environ["CARDS_SERVICE_TOKEN"] = settings["read"]["blackjack"]
+        os.environ["CORS_ORIGINS"] = ",".join(config["CORS_ORIGINS"])
+        app, _ = create_app(
+            {
+                **config,
+                "CARDS_GAME_ACCOUNT_TOKENS": {"blackjack": settings["callbacks"]["blackjack"]},
+                "SECRET_KEY": settings["blackjackSecret"],
+                "BLACKJACK_START_WORKER": operation == "serve",
+                "BLACKJACK_AUTO_CREATE_SCHEMA": False,
+                "BLACKJACK_VERSION": config["COMPONENT_VERSION"],
+                "BLACKJACK_REVISION": config["SOURCE_REVISION"],
+                "SESSION_COOKIE_NAME": f"blackjack_session_{settings['ports']['blackjack']}",
+                "BLACKJACK_SECURE_COOKIE": False,
+            }
+        )
+    else:
+        app = create_app(
+            {
+                **config,
+                "CARDS_ACCOUNTS_URL": f"http://127.0.0.1:{settings['ports']['accounts']}",
+                "CARDS_SERVICE_ID": role + "-game",
+                "CARDS_SERVICE_TOKEN": settings["read"][role],
+                "GAME_ACCOUNT_TOKENS": {role: settings["callbacks"][role]},
+                **({"SECRET_KEY": settings["golfSecret"], "START_GOLF_WORKER": operation == "serve"} if role == "golf" else {}),
+                **({"SECRET_KEY": settings["handandfootSecret"], "START_WORKER": operation == "serve",
+                    # Full-match rehearsals may shorten bot pauses; rules and deals stay unchanged.
+                    "BOT_INTERVAL": settings.get("handandfootBotInterval", .65),
+                    "SESSION_COOKIE_NAME": f"handandfoot_session_{settings['ports']['handandfoot']}",
+                    "DEVELOPMENT_FIXTURES": True, "CARDS_COOKIE_SECURE": False,
+                    "ALLOWED_ORIGINS": config["CORS_ORIGINS"]} if role == "handandfoot" else {}),
+            }
+        )
 
 if operation == "migrate":
     with app.app_context():
@@ -156,20 +174,27 @@ else:
         def outside_gate(*args, **kwargs):
             if role == "handandfoot":
                 assert not app.extensions["room_lock"]._is_owned()
+            elif role == "blackjack":
+                assert not app.extensions["blackjack_runtime"].lock._is_owned()
             elif role != "golf":
-                assert app.extensions["game_account_gate"].owner is None
+                assert not app.extensions["game_account_gate"]._is_owned()
             else:
                 assert not app.extensions["golf_runtime"].lock._is_owned()
             return original(*args, **kwargs)
 
         provider._call = outside_gate
-        app.extensions["socketio"].run(
+        socketio = (
+            app.extensions["blackjack_socketio"]
+            if role == "blackjack"
+            else app.extensions["socketio"]
+        )
+        socketio.run(
             app,
             host="127.0.0.1",
             port=settings["ports"][role],
             use_reloader=False,
             log_output=False,
-            **({"allow_unsafe_werkzeug": True} if role in {"golf", "handandfoot"} else {}),
+            allow_unsafe_werkzeug=True,
         )
     else:
         app.run(

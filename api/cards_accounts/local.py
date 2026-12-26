@@ -35,7 +35,7 @@ def identity(user, card_backs=None, *, deleting=None):
     choices = DEFAULT_CARD_BACKS | card_backs
     return AccountIdentity(
         user.id, user.username, user.profile_icon, user.email_verified,
-        choices["golf"], choices["handandfoot"],
+        choices["golf"], choices["handandfoot"], choices["blackjack"],
     )
 
 

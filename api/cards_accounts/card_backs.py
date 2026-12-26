@@ -1,6 +1,10 @@
 """Approved card-back identifiers accepted by account profiles."""
 
-DEFAULT_CARD_BACKS = {"golf": "argyle", "handandfoot": "single-leaves"}
+DEFAULT_CARD_BACKS = {
+    "golf": "argyle",
+    "handandfoot": "single-leaves",
+    "blackjack": "midnight-espresso",
+}
 
 CARD_BACK_DESIGNS = {
     "golf": frozenset(
@@ -76,3 +80,46 @@ CARD_BACK_DESIGNS["handandfoot"] = frozenset([
     "north-star",
     "compass"
 ])
+
+CARD_BACK_DESIGNS["blackjack"] = frozenset(
+    {
+        "midnight-espresso",
+        "velvet-martini",
+        "three-bean-crema",
+        "roasted-bean-lattice",
+        "coupe-and-crown",
+        "crema-swirl",
+        "cocktail-shaker",
+        "blackjack-21-crown",
+        "roulette-wheel",
+        "velvet-dice",
+        "high-roller-stack",
+        "monte-carlo-suits",
+        "dealer-table-arc",
+        "monarch-filigree",
+        "velvet-horseshoe",
+        "crown-crest",
+        "natural-21",
+        "house-chip",
+        "royal-fan",
+        "sovereign-ace",
+        "art-deco-fan",
+        "chrysler-sunburst",
+        "gilded-chevron",
+        "champagne-lattice",
+        "parlor-chandelier",
+        "espresso-argyle",
+        "velvet-diamond",
+        "salon-harlequin",
+        "mocha-tweed",
+        "rosewood-tartan",
+        "decanter-quatrefoil",
+        "roast-botanical",
+        "pressed-ginkgo",
+        "parlor-damask",
+        "camellia-medallion",
+        "espresso-celestial",
+        "north-star-compass",
+        "espresso-pinstripe",
+    }
+)

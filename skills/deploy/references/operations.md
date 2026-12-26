@@ -1,7 +1,7 @@
 # Repository and release operations
 
 The Windows workspace contains sibling repositories under
-`D:/My Documents/Code`: `cards`, `hearts`, `euchre`, `golf`, `handandfoot`, and `infra`.
+`D:/My Documents/Code`: `cards`, `hearts`, `euchre`, `golf`, `handandfoot`, `blackjack`, and `infra`.
 Locate the same siblings from the selected checkout when running elsewhere. Verify
 remotes: application repositories are `github.com/shmemcat/<repo>`, except the
 local `handandfoot` checkout uses `github.com/shmemcat/hand-and-foot`; Infra is
@@ -17,6 +17,8 @@ local `handandfoot` checkout uses `github.com/shmemcat/hand-and-foot`; Infra is
 - Golf frontend: `web/`, `web-v*`, `golf-web`, record `golf-web`.
 - Hand and Foot backend: `api/`, `game-v*`, `handandfoot-game-api`, record `handandfoot-game`.
 - Hand and Foot frontend: `web/`, `web-v*`, `handandfoot-web`, record `handandfoot-web`.
+- Blackjack backend: `api/`, `game-v*`, `blackjack-game-api`, record `blackjack-game`.
+- Blackjack frontend: `web/`, `web-v*`, `blackjack-web`, record `blackjack-web`.
 - Cards accounts: `api/`, `accounts-v*`, `cards-accounts-api`, record `cards-accounts`.
 - Cards hub/gateway: web assets, `scripts/build.mjs`, `scripts/serve.mjs`,
   `deploy/Dockerfile` and relevant gateway inputs; `gateway-v*`, `cards-web`,
@@ -153,3 +155,22 @@ If absent, finish publication and report the pending one-time Infra activation.
 Use the same fresh-generation plan/promote, backup for backend changes, peer
 continuity checks, health/readiness verification and journaled rollback as the
 other games.
+
+## Blackjack
+
+Use `/deploy blackjack`. The shared `prepare-request.mjs` emits the canonical
+host repository key `blackjack`, scoped to `blackjack-game` and `blackjack-web`.
+
+Run the applicable checks: `npm run typecheck`, `npm test`, `npm run test:web`,
+`npm run build`, `npm run test:api`, `npm run test:accounts`, and
+`npm run test:release`. The independent backend uses `uv sync --locked --group dev`
+and `uv run --locked --group dev python -m pytest -q` from `api/`.
+
+Run Blackjack's `scripts/rehearse-release.mjs <status.json> <record.json>
+[second-record.json]` against fresh production status and the actual published
+records. Refresh Infra's `kernel` branch first so the mounted `proxy.conf`
+matches production.
+
+Require `status.images.blackjack` and `status.images['blackjack-web']` with the
+reviewed host policy, adopted schema, and scoped credentials already activated.
+If absent, finish publication and report the pending one-time Infra activation.

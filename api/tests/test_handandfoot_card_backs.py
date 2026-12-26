@@ -11,8 +11,16 @@ def test_handandfoot_defaults_and_display_first_save_preserve_golf(client, app, 
     post(client, "profile", {"card_back": {"game": "golf", "design": "ginkgo"}})
     result = post(client, "profile", {"card_back": {"game": "handandfoot", "display": "players"}})
     assert result.status_code == 200
-    assert result.json["user"]["card_backs"] == {"golf": "ginkgo", "handandfoot": "single-leaves"}
-    assert result.json["user"]["card_back_display"] == {"golf": "uniform", "handandfoot": "players"}
+    assert result.json["user"]["card_backs"] == {
+        "golf": "ginkgo",
+        "handandfoot": "single-leaves",
+        "blackjack": "midnight-espresso",
+    }
+    assert result.json["user"]["card_back_display"] == {
+        "golf": "uniform",
+        "handandfoot": "players",
+        "blackjack": "uniform",
+    }
     assert len(CARD_BACK_DESIGNS["handandfoot"]) == 35
     for design in CARD_BACK_DESIGNS["handandfoot"]:
         result = post(client, "profile", {"card_back": {"game": "handandfoot", "design": design}})

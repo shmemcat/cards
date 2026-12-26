@@ -35,7 +35,7 @@ class User(db.Model):
     def to_dict(self, *, include_preferences=True):
         card_backs = dict(DEFAULT_CARD_BACKS)
         card_back_display = dict.fromkeys(DEFAULT_CARD_BACKS, "uniform")
-        turn_sound = dict.fromkeys(("golf", "euchre", "hearts"), False)
+        turn_sound = dict.fromkeys(("golf", "euchre", "hearts", "blackjack"), False)
         turn_sound_options = {
             game: {"sound": "pop", "volume": 0.15} for game in turn_sound
         }

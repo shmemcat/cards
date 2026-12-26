@@ -50,7 +50,7 @@ async function runChecks() {
     assert.equal((await get(path)).status, 404, path);
   }
   // Local redirects must keep the browser's HTTPS origin and never expose port 8080.
-  for (const path of ['/hearts', '/euchre', '/golf', '/user']) {
+  for (const path of ['/hearts', '/euchre', '/golf', '/hand-and-foot', '/blackjack', '/user']) {
     const query = '?next=%2Fgolf%2F&value=one%20two';
     const response = await get(path + query);
     assert.equal(response.status, 308, path);

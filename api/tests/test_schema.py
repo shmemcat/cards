@@ -108,7 +108,7 @@ def test_turn_sound_upgrade_preserves_existing_accounts(app, user):
         assert existing.username == "existing_player"
         assert existing.profile_icon == "cat"
         assert existing.to_dict()["turn_sound"] == dict.fromkeys(
-            ("golf", "euchre", "hearts"), False
+            ("golf", "euchre", "hearts", "blackjack"), False
         )
 
 
@@ -126,7 +126,7 @@ def test_compatible_server_keeps_accounts_usable_before_migration(app, client, u
     session = sign_in(client)
     assert session.status_code == 200
     assert session.json["user"]["turn_sound"] == dict.fromkeys(
-        ("golf", "euchre", "hearts"), False
+        ("golf", "euchre", "hearts", "blackjack"), False
     )
     assert post(client, "profile", {"profile_icon": "sparkles"}).status_code == 200
     assert (

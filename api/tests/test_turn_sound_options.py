@@ -7,7 +7,7 @@ from cards_accounts.schema import schema_ready, upgrade_schema
 from tests.conftest import post, sign_in
 
 
-@pytest.mark.parametrize("game", ["golf", "hearts", "euchre"])
+@pytest.mark.parametrize("game", ["golf", "hearts", "euchre", "blackjack"])
 def test_sound_and_volume_are_per_game_and_do_not_enable_alerts(
     client, user, app, game
 ):
@@ -24,7 +24,7 @@ def test_sound_and_volume_are_per_game_and_do_not_enable_alerts(
         "sound": "notification",
         "volume": 0.9,
     }
-    for other in ("golf", "hearts", "euchre"):
+    for other in ("golf", "hearts", "euchre", "blackjack"):
         if other != game:
             assert response.json["user"]["turn_sound_options"][other] == {
                 "sound": "pop",
@@ -109,7 +109,12 @@ def test_additive_migration_preserves_old_opt_in_and_session(client, user, app):
         assert schema_ready()
     state = client.get("/account/session").json["user"]
     assert state["id"] == str(user)
-    assert state["turn_sound"] == {"golf": True, "euchre": False, "hearts": True}
+    assert state["turn_sound"] == {
+        "golf": True,
+        "euchre": False,
+        "hearts": True,
+        "blackjack": False,
+    }
     assert state["turn_sound_options"]["hearts"] == {"sound": "pop", "volume": 0.15}
     response = post(
         client,

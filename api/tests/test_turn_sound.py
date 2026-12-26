@@ -15,7 +15,7 @@ def test_existing_accounts_and_guests_default_to_off(client, user):
         == 401
     )
     assert sign_in(client).json["user"]["turn_sound"] == dict.fromkeys(
-        ("golf", "euchre", "hearts"), False
+        ("golf", "euchre", "hearts", "blackjack"), False
     )
 
 
@@ -34,17 +34,17 @@ def test_new_accounts_default_to_off(client, app):
     )
     with app.app_context():
         assert User.query.one().to_dict()["turn_sound"] == dict.fromkeys(
-            ("golf", "euchre", "hearts"), False
+            ("golf", "euchre", "hearts", "blackjack"), False
         )
         assert TurnSoundOption.query.count() == 0
 
 
-@pytest.mark.parametrize("game", ["golf", "euchre", "hearts"])
+@pytest.mark.parametrize("game", ["golf", "euchre", "hearts", "blackjack"])
 def test_opt_in_is_saved_per_game_and_account(client, app, user, game):
     sign_in(client)
     result = post(client, "profile", {"turn_sound": {"game": game, "enabled": True}})
     assert result.status_code == 200
-    expected = {name: name == game for name in ("golf", "euchre", "hearts")}
+    expected = {name: name == game for name in ("golf", "euchre", "hearts", "blackjack")}
     assert result.json["user"]["turn_sound"] == expected
     post(client, "logout")
     assert client.get("/account/session").json["user"] is None

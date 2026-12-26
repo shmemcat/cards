@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="description" content="Hearts, Euchre, Golf, and Hand &amp; Foot, by shmemcat.">
+    <meta name="description" content="Hearts, Euchre, Golf, Hand &amp; Foot, and Blackjack, by shmemcat.">
     <meta name="theme-color" content="#191b22">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
@@ -15,7 +15,7 @@
     <meta property="og:title" content="Cards · shmemcat">
     <meta property="og:site_name" content="Cards">
     <meta property="og:url" content="https://cards.shmem.dev/">
-    <meta property="og:description" content="Hearts, Euchre, Golf, and Hand &amp; Foot, by shmemcat.">
+    <meta property="og:description" content="Hearts, Euchre, Golf, Hand &amp; Foot, and Blackjack, by shmemcat.">
     <meta property="og:image" content="https://cards.shmem.dev/images/og-image.png?v=four-games">
     <meta property="og:image:type" content="image/png">
     <meta property="og:image:width" content="1200">
@@ -24,7 +24,7 @@
     <!-- Twitter Card -->
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:title" content="Cards · shmemcat">
-    <meta name="twitter:description" content="Hearts, Euchre, Golf, and Hand &amp; Foot, by shmemcat.">
+    <meta name="twitter:description" content="Hearts, Euchre, Golf, Hand &amp; Foot, and Blackjack, by shmemcat.">
     <meta name="twitter:image" content="https://cards.shmem.dev/images/og-image.png?v=four-games">
     <meta name="twitter:image:alt" content="Cards, with Hearts, Euchre, Golf, and Hand &amp; Foot names over their logos in a two-by-two grid on a dark background.">
     <link rel="icon" href="/favicon.svg?v=cards-icon" type="image/svg+xml">
@@ -34,6 +34,7 @@
     <link rel="preload" href="/assets/fonts/TerminalDosis-ExtraBold.ttf" as="font" type="font/ttf" crossorigin>
     <link rel="preload" href="/assets/fonts/Fraunces-Variable.ttf" as="font" type="font/ttf" crossorigin>
     <link rel="preload" href="/assets/fonts/Bitter-Variable.ttf" as="font" type="font/ttf" crossorigin>
+    <link rel="preload" href="/assets/fonts/JosefinSans-Variable.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="stylesheet" href="/styles.css">
     <script src="/theme.js"></script>
     <script>
@@ -52,6 +53,7 @@
           document.fonts.load('900 1em "Terminal Dosis"'),
           document.fonts.load('700 1em "Fraunces"'),
           document.fonts.load('600 1em "Bitter"'),
+          document.fonts.load('700 1em "Josefin Sans"'),
         ]).then(reveal);
       })();
     </script>
@@ -100,6 +102,13 @@
             <div class="game-wordmark">
               <span class="game-logo" aria-hidden="true"></span>
               <h2>Hand &amp; Foot</h2>
+            </div>
+            <span class="play-button" aria-hidden="true"><span class="button-shine"></span>Play</span>
+          </a>
+          <a class="game-choice game-blackjack" href="/blackjack/" aria-label="Play Blackjack">
+            <div class="game-wordmark">
+              <span class="game-logo" aria-hidden="true"></span>
+              <h2>Blackjack</h2>
             </div>
             <span class="play-button" aria-hidden="true"><span class="button-shine"></span>Play</span>
           </a>

@@ -60,7 +60,7 @@ function showDeleteDialog() {
   activeDeleteDialog = dialog;
   dialog.className = 'account-delete-dialog';
   dialog.setAttribute('aria-labelledby', 'delete-title');
-  dialog.innerHTML = '<h2 id="delete-title">Delete Account</h2><p>Are you sure? This deletes your shared account and saved user data across Cards, Hearts, Euchre, Golf, and Hand &amp; Foot. This cannot be undone.</p><div class="account-actions"><button type="button" class="account-button account-button-danger" id="delete-yes">Yes</button><button type="button" class="account-button" id="delete-no">No</button></div>';
+  dialog.innerHTML = '<h2 id="delete-title">Delete Account</h2><p>Are you sure? This deletes your shared account and saved user data across Cards, Hearts, Euchre, Golf, Hand &amp; Foot, and Blackjack. This cannot be undone.</p><div class="account-actions"><button type="button" class="account-button account-button-danger" id="delete-yes">Yes</button><button type="button" class="account-button" id="delete-no">No</button></div>';
   document.body.append(dialog);
   dialog.addEventListener('close', () => {
     if (activeDeleteDialog === dialog) activeDeleteDialog = null;

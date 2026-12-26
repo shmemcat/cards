@@ -11,22 +11,25 @@ import { rewriteSplitProxy } from './split-stack.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-test('rewriteSplitProxy rewrites handandfoot:5104 and all other service targets', async () => {
+test('rewriteSplitProxy rewrites handandfoot:5104, blackjack:5105, and all other service targets', async () => {
   const template = await readFile(resolve(root, 'deploy/split/proxy.conf'), 'utf8');
-  const roles = ['accounts', 'hearts', 'euchre', 'golf', 'handandfoot'];
+  const roles = ['accounts', 'hearts', 'euchre', 'golf', 'handandfoot', 'blackjack'];
   const ports = {
     accounts: 6100,
     hearts: 6101,
     euchre: 6102,
     golf: 6103,
     handandfoot: 6104,
+    blackjack: 6105,
   };
   const rewritten = rewriteSplitProxy(template, roles, ports);
+  assert.doesNotMatch(rewritten, /\bblackjack:5105\b/);
   assert.doesNotMatch(rewritten, /\bhandandfoot:5104\b/);
   assert.doesNotMatch(rewritten, /\bgolf:5003\b/);
   assert.doesNotMatch(rewritten, /\beuchre:5002\b/);
   assert.doesNotMatch(rewritten, /\bhearts:5001\b/);
   assert.doesNotMatch(rewritten, /\baccounts:5001\b/);
+  assert.match(rewritten, /set \$cards_api 127\.0\.0\.1:6105;/);
   assert.match(rewritten, /set \$cards_api 127\.0\.0\.1:6104;/);
   assert.match(rewritten, /set \$cards_api 127\.0\.0\.1:6103;/);
   assert.match(rewritten, /set \$cards_api 127\.0\.0\.1:6102;/);
@@ -41,6 +44,7 @@ test('proxyTimeout gives 120s to both slashless and slashed Socket.IO polling pa
     euchre: new URL('http://127.0.0.1:5102/'),
     golf: new URL('http://127.0.0.1:5103/'),
     handandfoot: new URL('http://127.0.0.1:5104/'),
+    blackjack: new URL('http://127.0.0.1:5105/'),
     legacy: null,
   };
   for (const path of [
@@ -48,6 +52,8 @@ test('proxyTimeout gives 120s to both slashless and slashed Socket.IO polling pa
     '/golf/socket.io/',
     '/hand-and-foot/socket.io',
     '/hand-and-foot/socket.io/',
+    '/blackjack/socket.io',
+    '/blackjack/socket.io/',
     '/hearts/socket.io',
     '/hearts/socket.io/',
     '/euchre/socket.io',
@@ -56,7 +62,7 @@ test('proxyTimeout gives 120s to both slashless and slashed Socket.IO polling pa
     const dest = apiDestination(new URL(`http://localhost:3000${path}?EIO=4&transport=polling`), targets);
     assert.equal(proxyTimeout(dest.pathname), 120000, `expected 120s for ${path} -> ${dest.pathname}`);
   }
-  for (const path of ['/api/account/session', '/api/golf/rooms', '/api/hand-and-foot/rooms']) {
+  for (const path of ['/api/account/session', '/api/golf/rooms', '/api/hand-and-foot/rooms', '/api/blackjack/rooms']) {
     const dest = apiDestination(new URL(`http://localhost:3000${path}`), targets);
     assert.equal(proxyTimeout(dest.pathname), 15000, `expected 15s for ${path} -> ${dest.pathname}`);
   }
@@ -238,8 +244,8 @@ test('public/account.js delete dialog lists all games and password reset while s
   const src = await readFile(resolve(root, 'public/account.js'), 'utf8');
   assert.match(
     src,
-    /across Cards, Hearts, Euchre, Golf, and Hand &amp; Foot\./,
-    'Delete confirmation dialog should mention Golf and Hand & Foot'
+    /across Cards, Hearts, Euchre, Golf, Hand &amp; Foot, and Blackjack\./,
+    'Delete confirmation dialog should mention Golf, Hand & Foot, and Blackjack'
   );
   await runResetPasswordWhileSignedIn({ failPostResetSession: false });
   await runResetPasswordWhileSignedIn({ failPostResetSession: true });

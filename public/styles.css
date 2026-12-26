@@ -33,6 +33,13 @@
   font-style: normal;
   font-display: swap;
 }
+@font-face {
+  font-family: "Josefin Sans";
+  src: url("/assets/fonts/JosefinSans-Variable.woff2") format("woff2");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
 :root {
   color-scheme: dark;
   --hub-background: #191b22;
@@ -180,15 +187,19 @@ h1 {
   text-transform: uppercase;
 }
 .games {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 24px;
-  width: min(100%, 800px);
+  --games-gap: 24px;
+  --games-cols: 3;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--games-gap);
+  width: min(100%, 1030px);
   margin-inline: auto;
 }
 .game-choice {
   --game-font: "EB Garamond", Georgia, serif;
   position: relative;
+  flex: 0 0 calc((100% - var(--games-gap) * (var(--games-cols) - 1)) / var(--games-cols));
   min-width: 0;
   min-height: 244px;
   padding: 18px 24px 22px;
@@ -304,7 +315,7 @@ h2 {
   letter-spacing: 5px;
   text-indent: 5px;
 }
-.game-euchre .play-button, .game-golf .play-button, .game-handandfoot .play-button {
+.game-euchre .play-button, .game-golf .play-button, .game-handandfoot .play-button, .game-blackjack .play-button {
   font-size: 16px;
   font-weight: 800;
   letter-spacing: 1px;
@@ -314,6 +325,7 @@ h2 {
 .game-euchre .play-button { font-variant-caps: small-caps; }
 .game-golf .play-button { font-weight: 700; }
 .game-handandfoot .play-button { font-weight: 600; }
+.game-blackjack .play-button { font-weight: 700; }
 .button-shine {
   position: absolute;
   top: 2.5px;
@@ -398,13 +410,16 @@ footer {
 .account-text-link:not(:disabled):is(:hover, :focus-visible) { color: var(--hub-accent); }
 .account-error { color: var(--hub-danger); }
 .nav-account > span:last-child { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 860px) {
+  .games { --games-cols: 2; width: min(100%, 640px); }
+}
 @media (max-width: 650px) {
   .site-shell { width: min(100% - 36px, 420px); }
   .hub-shell { width: min(100% - 36px, 580px); }
   .site-header { min-height: 76px; }
   .hub { padding: 12px 0 24px; }
   h1 { margin-bottom: 34px; font-size: 46px; letter-spacing: 10px; text-indent: 10px; }
-  .games { gap: 14px; }
+  .games { --games-gap: 14px; --games-cols: 2; }
   .game-choice { min-height: 212px; padding: 14px 12px 18px; gap: 12px; border-radius: 18px; }
   .game-wordmark { height: 134px; }
   .game-logo { width: 124px; height: 124px; max-width: 100%; }
@@ -482,15 +497,43 @@ footer {
   box-shadow: inset 3px 3px 0 var(--game-button-shadow-pressed);
 }
 .game-handandfoot .game-logo { --game-mask: url("/assets/handandfoot-logo.svg"); }
-.game-handandfoot h2 { font-size: 30px; font-weight: 600; letter-spacing: 2px; text-indent: 2px; }
+.game-handandfoot h2 { font-size: 28px; font-weight: 600; letter-spacing: 2px; text-indent: 2px; }
+.game-blackjack {
+  --game-font: "Josefin Sans", sans-serif;
+  --game-panel: #2b211e;
+  --game-text: #f2e9e1;
+  --game-logo: #634f47;
+  --game-button: #d49e9a;
+  --game-button-hover: #bc8582;
+  --game-button-text: #241715;
+  --game-button-shadow: #7e525270;
+  --game-button-shadow-hover: #5e393980;
+  --game-shine: #f2d0cc;
+  --game-shine-hover: #deb1ad;
+}
+[data-theme="light"] .game-blackjack {
+  --game-panel: #f2eae1;
+  --game-text: #332520;
+  --game-logo: #d2c2b5;
+  --game-button: #d49e9a;
+  --game-button-hover: #bc8582;
+  --game-button-text: #2b1c19;
+  --game-button-shadow: #9d68684f;
+  --game-button-shadow-hover: #7e505066;
+  --game-shine: #f4d5d2;
+  --game-shine-hover: #e4b8b4;
+}
+.game-blackjack .game-logo { --game-mask: url("/assets/blackjack-logo.svg"); }
+.game-blackjack h2 { font-size: 32px; font-weight: 700; letter-spacing: 5px; text-indent: 5px; }
 @media (min-width: 651px) and (max-height: 760px) {
   .hub-shell .site-header { min-height: 64px; }
   .hub > h1 { font-size: 52px; margin-bottom: 20px; }
-  .games { gap: 20px; }
+  .games { --games-gap: 20px; }
   .game-choice { min-height: 222px; padding-block: 16px 20px; gap: 12px; }
   .game-wordmark { height: 134px; }
   .game-logo { width: 134px; height: 134px; }
 }
 @media (max-width: 650px) {
   .game-handandfoot h2 { font-size: clamp(20px, 4.5vw, 28px); letter-spacing: 1px; text-indent: 1px; }
+  .game-blackjack h2 { font-size: clamp(19px, 4.8vw, 30px); letter-spacing: 2px; text-indent: 2px; }
 }

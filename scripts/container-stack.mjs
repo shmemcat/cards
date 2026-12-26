@@ -43,6 +43,7 @@ export async function startContainerStack({
   cutover,
   golf,
   handandfoot,
+  blackjack,
 } = {}) {
   if (!['public', 'hearts'].includes(databaseSchema))
     throw new Error('Unsupported rehearsal schema');
@@ -56,6 +57,11 @@ export async function startContainerStack({
     assert(golf && !cutover, 'Hand and Foot rehearses against the complete split collection');
     for (const [key, repository] of [['game', 'handandfoot-game-api'], ['web', 'handandfoot-web']])
       assert(new RegExp(`^ghcr\\.io/shmemcat/${repository}@sha256:[a-f0-9]{64}$`).test(handandfoot[key]), 'Hand and Foot requires published immutable images');
+  }
+  if (blackjack) {
+    assert(golf && handandfoot && !cutover, 'Blackjack rehearses against the complete split collection');
+    for (const [key, repository] of [['game', 'blackjack-game-api'], ['web', 'blackjack-web']])
+      assert(new RegExp(`^ghcr\\.io/shmemcat/${repository}@sha256:[a-f0-9]{64}$`).test(blackjack[key]), 'Blackjack requires published immutable images');
   }
   await mkdir(resolve(root, '.local'), { recursive: true });
   const directory = await mkdtemp(resolve(root, '.local/split-images-'));
@@ -107,6 +113,12 @@ export async function startContainerStack({
       SPLIT_HANDANDFOOT_DIR: resolve(root, '../handandfoot/deploy'),
       SPLIT_HANDANDFOOT_PROXY_FILE: resolve(handandfoot.proxyFile || resolve(root, '../infra/nuttybox/containers/cards-split/proxy.conf')),
     } : {}),
+    ...(blackjack ? {
+      SPLIT_BLACKJACK_READ: credential(), SPLIT_BLACKJACK_CALLBACK: credential(), SPLIT_BLACKJACK_SECRET: credential(),
+      BLACKJACK_IMAGE: blackjack.game, BLACKJACK_WEB_IMAGE: blackjack.web,
+      SPLIT_BLACKJACK_DIR: resolve(root, '../blackjack/deploy'),
+      SPLIT_BLACKJACK_PROXY_FILE: resolve(blackjack.proxyFile || resolve(root, '../infra/nuttybox/containers/cards-split/proxy.conf')),
+    } : {}),
     ...(cutover
       ? {
           LEGACY_IMAGE: cutover.legacy,
@@ -135,6 +147,7 @@ export async function startContainerStack({
     ...(cutover ? ['-f', resolve(root, 'deploy/compose.cutover.yml')] : []),
     ...(golf ? ['-f', resolve(root, '../golf/deploy/compose.release.yml')] : []),
     ...(handandfoot ? ['-f', resolve(root, '../handandfoot/deploy/compose.release.yml')] : []),
+    ...(blackjack ? ['-f', resolve(root, '../blackjack/deploy/compose.release.yml')] : []),
   ];
   async function command(extra, capture = false) {
     const cleanup = extra[0] === 'down';
@@ -200,7 +213,7 @@ export async function startContainerStack({
     },
     identity: (role) => command(['ps', '-q', role], true),
     async health(role) {
-      const servicePort = role === 'handandfoot' ? 5104 : role === 'golf' ? 5003 : role === 'euchre' ? 5002 : 5001;
+      const servicePort = role === 'blackjack' ? 5105 : role === 'handandfoot' ? 5104 : role === 'golf' ? 5003 : role === 'euchre' ? 5002 : 5001;
       const health = JSON.parse(
         await command(
           [
@@ -233,7 +246,7 @@ export async function startContainerStack({
       return health;
     },
     async restart(role) {
-      if (!['accounts', 'hearts', 'euchre', 'gateway', ...(golf ? ['golf'] : []), ...(handandfoot ? ['handandfoot'] : [])].includes(role))
+      if (!['accounts', 'hearts', 'euchre', 'gateway', ...(golf ? ['golf'] : []), ...(handandfoot ? ['handandfoot'] : []), ...(blackjack ? ['blackjack'] : [])].includes(role))
         throw new Error('Unknown component');
       await command([
         'up',

@@ -81,8 +81,10 @@ recovery. Game servers validate sessions through its private interface and own
 their gameplay data. Account deletion coordinates cleanup across configured
 games. Each component can be released and restarted independently.
 
-See the [accounts service](api/README.md) and
-[private account contract](docs/account-interface-v1.md) for the service boundary.
+See the [accounts service](api/README.md),
+[private account contract](docs/account-interface-v1.md), and
+[game service standard](docs/game-service-standard.md) for the service boundary
+and forward game architecture.
 
 ## Getting Started
 

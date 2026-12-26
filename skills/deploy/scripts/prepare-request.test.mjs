@@ -42,6 +42,27 @@ test('Hand and Foot promotions retain repository, recovery and immutable-source 
   assert.throws(() => prepareRequest('hand-and-foot', status, [{ ...game, sourceRevision: 'short' }]));
 });
 
+test('Blackjack promotions keep repository, recovery and immutable-source checks', () => {
+  const game = { ...record, component: 'blackjack-game', image: `ghcr.io/shmemcat/blackjack-game-api@sha256:${'b'.repeat(64)}` };
+  const web = { ...record, component: 'blackjack-web', image: `ghcr.io/shmemcat/blackjack-web@sha256:${'b'.repeat(64)}` };
+  for (const releases of [[game], [web], [game, web]]) {
+    assert.deepEqual(prepareRequest('blackjack', status, releases), {
+      version: 1, repo: 'blackjack', expectedGeneration: status.generation, releases,
+    });
+  }
+  for (const repo of ['cards', 'hearts', 'euchre', 'golf', 'hand-and-foot']) {
+    assert.throws(() => prepareRequest(repo, status, [game]));
+    assert.throws(() => prepareRequest(repo, status, [web]));
+    assert.throws(() => prepareRequest('blackjack', status, [{ ...record, component: repo === 'cards' ? 'cards-accounts' : (repo === 'hand-and-foot' ? 'handandfoot' : repo) + '-game' }]));
+  }
+  assert.throws(() => prepareRequest('blackjack', { ...status, pending: true }, [game, web]));
+  assert.throws(() => prepareRequest('blackjack', { ...status, generation: 'stale' }, [game]));
+  assert.throws(() => prepareRequest('blackjack', status, [web, web]));
+  assert.throws(() => prepareRequest('blackjack', status, []));
+  assert.throws(() => prepareRequest('blackjack', status, [{ ...game, image: 'ghcr.io/shmemcat/blackjack-game-api:latest' }]));
+  assert.throws(() => prepareRequest('blackjack', status, [{ ...game, sourceRevision: 'short' }]));
+});
+
 test('refuses pending recovery, foreign components and duplicates', () => {
   assert.throws(() => prepareRequest('hearts', { ...status, pending: true }, [record]));
   assert.throws(() => prepareRequest('euchre', status, [record]));

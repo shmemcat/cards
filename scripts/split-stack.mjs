@@ -13,6 +13,7 @@ export const splitProxyPorts = {
   euchre: 5002,
   golf: 5003,
   handandfoot: 5104,
+  blackjack: 5105,
 };
 export function rewriteSplitProxy(template, roles, ports) {
   let proxy = template;
@@ -30,6 +31,7 @@ const paths = {
   euchre: resolve(root, '../euchre/api'),
   golf: resolve(root, '../golf/api'),
   handandfoot: resolve(root, '../handandfoot/api'),
+  blackjack: resolve(root, '../blackjack/api'),
 };
 const key = () => randomBytes(40).toString('hex');
 export async function freePort() {
@@ -44,15 +46,15 @@ export function isolatedEnvironment(env = process.env) {
   return Object.fromEntries(
     Object.entries(env).filter(
       ([name]) =>
-        !/^(?:CARDS_|HEARTS_|EUCHRE_|GOLF_|HANDANDFOOT_|DATABASE_URL$|JWT_SECRET$|SMTP|FLASK_|ADMIN_KEY$|CORS_ORIGINS$|FRONTEND_URL$|PGOPTIONS$)/i.test(
+        !/^(?:CARDS_|HEARTS_|EUCHRE_|GOLF_|HANDANDFOOT_|BLACKJACK_|DATABASE_URL$|JWT_SECRET$|SMTP|FLASK_|ADMIN_KEY$|CORS_ORIGINS$|FRONTEND_URL$|PGOPTIONS$)/i.test(
           name
         )
     )
   );
 }
 
-export async function stackSettings(directory, requestedPorts, golf = false, handandfoot = false) {
-  const roles = [...baseRoles, ...(golf ? ['golf'] : []), ...(handandfoot ? ['handandfoot'] : [])];
+export async function stackSettings(directory, requestedPorts, golf = false, handandfoot = false, blackjack = false) {
+  const roles = [...baseRoles, ...(golf ? ['golf'] : []), ...(handandfoot ? ['handandfoot'] : []), ...(blackjack ? ['blackjack'] : [])];
   const local = resolve(root, '.local');
   const target = resolve(directory);
   if (dirname(target) !== local || !basename(target).startsWith('split-'))
@@ -109,6 +111,15 @@ export async function stackSettings(directory, requestedPorts, golf = false, han
   }
   if (handandfoot && ![settings.handandfootSecret, settings.read.handandfoot, settings.callbacks.handandfoot].every(value => typeof value === 'string' && value.length >= 40))
     throw new Error('Invalid Hand & Foot service credentials.');
+  if (blackjack && !settings.blackjackSecret) {
+    settings.blackjackSecret = key();
+    settings.read.blackjack = key();
+    settings.callbacks.blackjack = key();
+    settings.ports.blackjack = requestedPorts?.blackjack || settings.ports.blackjack || await freePort();
+    await writeFile(file, JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 });
+  }
+  if (blackjack && ![settings.blackjackSecret, settings.read.blackjack, settings.callbacks.blackjack].every(value => typeof value === 'string' && value.length >= 40))
+    throw new Error('Invalid Blackjack service credentials.');
   const ports = ['gateway', ...roles].map((role) => settings.ports?.[role]);
   if (
     !ports.every((port) => Number.isInteger(port) && port > 1023 && port < 65536) ||
@@ -129,9 +140,10 @@ export async function startNativeStack({
   onCreated,
   golf = false,
   handandfoot = false,
+  blackjack = false,
 } = {}) {
-  const roles = [...baseRoles, ...(golf ? ['golf'] : []), ...(handandfoot ? ['handandfoot'] : [])];
-  const settings = await stackSettings(directory, ports, golf, handandfoot);
+  const roles = [...baseRoles, ...(golf ? ['golf'] : []), ...(handandfoot ? ['handandfoot'] : []), ...(blackjack ? ['blackjack'] : [])];
+  const settings = await stackSettings(directory, ports, golf, handandfoot, blackjack);
   for (const port of [...['gateway', ...roles].map(role => settings.ports[role]), ...(web ? Object.values(webPorts) : [])]) {
     const listener = createServer();
     try {
@@ -170,6 +182,7 @@ export async function startNativeStack({
           CARDS_DEV_WEB_ORIGINS: JSON.stringify(web ? Object.values(webPorts).flatMap(port => ['localhost', '127.0.0.1'].map(host => `http://${host}:${port}`)) : []),
           CARDS_DEV_GOLF: golf ? '1' : '0',
           CARDS_DEV_HANDANDFOOT: handandfoot ? '1' : '0',
+          CARDS_DEV_BLACKJACK: blackjack ? '1' : '0',
         },
         label: role,
         echo,
@@ -233,6 +246,7 @@ export async function startNativeStack({
           EUCHRE_API_TARGET: base('euchre'),
           ...(golf ? { GOLF_API_TARGET: base('golf') } : {}),
           ...(handandfoot ? { HANDANDFOOT_API_TARGET: base('handandfoot') } : {}),
+          ...(blackjack ? { BLACKJACK_API_TARGET: base('blackjack') } : {}),
           ...(web ? Object.fromEntries(Object.entries(webPorts).map(([role, port]) => [role.toUpperCase() + '_LOCAL_URL', `http://localhost:${port}/`])) : {}),
           CARDS_DISABLE_LEGACY_SOCKET: '1',
           CARDS_LOCAL_OUTBOX: resolve(settings.directory, 'outbox'),
@@ -316,7 +330,8 @@ export async function startNativeStack({
               EUCHRE_API_TARGET: base('euchre'),
               ...(golf ? { GOLF_API_TARGET: base('golf') } : {}),
               ...(handandfoot ? { HANDANDFOOT_API_TARGET: base('handandfoot') } : {}),
-              ...(['golf', 'handandfoot'].includes(role) ? { VITE_CARDS_HOME_URL: base('gateway').replace('127.0.0.1', 'localhost') + '/' } : {}),
+              ...(blackjack ? { BLACKJACK_API_TARGET: base('blackjack') } : {}),
+              ...(['golf', 'handandfoot', 'blackjack'].includes(role) ? { VITE_CARDS_HOME_URL: base('gateway').replace('127.0.0.1', 'localhost') + '/' } : {}),
             },
             label: role + '-web',
             echo,
