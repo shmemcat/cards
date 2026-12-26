@@ -105,6 +105,14 @@ def test_legacy_host_cookie_is_accepted_during_sso_rollout(tmp_path):
     res = legacy_client.get("/account/session", base_url="https://cards.shmem.dev")
     assert res.status_code == 200
     assert res.get_json()["user"]["name"] == "familyuser"
+    # Visiting cards.shmem.dev promotes the legacy cookie to .shmem.dev SSO and clears __Host-
+    cookies = res.headers.getlist("Set-Cookie")
+    assert any("__Secure-cards_session=" in c and "Domain=shmem.dev" in c for c in cookies)
+    assert any("__Host-cards_session=;" in c and "Max-Age=0" in c for c in cookies)
+    # Subsequent visit to score.shmem.dev is automatically signed in
+    score_res = legacy_client.get("/account/session", base_url="https://score.shmem.dev")
+    assert score_res.status_code == 200
+    assert score_res.get_json()["user"]["name"] == "familyuser"
 
 
 def test_cookie_domain_must_match_public_url(tmp_path):

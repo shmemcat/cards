@@ -247,6 +247,13 @@ def session_response(rotate=False, user=None, user_data=None):
     if row is None and user is not None:
         # Caller holds the User row lock and handles commit-time races.
         row, raw = new_session(user)
+    legacy_cookie_present = bool(
+        not current_app.config.get("CARDS_COOKIE_NAME")
+        and current_app.config["CARDS_COOKIE_SECURE"]
+        and current_app.config.get("CARDS_COOKIE_DOMAIN")
+        and request.cookies.get("__Host-cards_session")
+    )
+    promote_legacy = legacy_cookie_present and not request.cookies.get(cookie_name())
     try:
         if row is None:
             row, raw = new_session()
@@ -255,6 +262,8 @@ def session_response(rotate=False, user=None, user_data=None):
             if row.expires_at < now + SIGNED_IN_SESSION_TTL - SESSION_REFRESH_INTERVAL:
                 row.expires_at = now + SIGNED_IN_SESSION_TTL
                 db.session.commit()
+                raw = _read_session_cookie()
+            elif promote_legacy:
                 raw = _read_session_cookie()
         user_id, csrf_token = row.user_id, row.csrf_token
     except (StaleDataError, ObjectDeletedError):
@@ -297,6 +306,14 @@ def session_response(rotate=False, user=None, user_data=None):
         if domain:
             cookie_kwargs["domain"] = domain
         response.set_cookie(cookie_name(), raw, **cookie_kwargs)
+        if legacy_cookie_present:
+            response.delete_cookie(
+                "__Host-cards_session",
+                path="/",
+                secure=True,
+                httponly=True,
+                samesite="Lax",
+            )
     response.headers["Cache-Control"] = "no-store"
     response.headers["Vary"] = "Cookie"
     return response
