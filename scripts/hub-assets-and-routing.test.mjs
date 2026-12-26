@@ -956,3 +956,29 @@ test('public/account-client.js, account.js, and app.js ignore stale window.focus
   await runFocusSessionRaceScenario('login');
   await runFocusSessionRaceScenario('logout-resolves-while-busy');
 });
+
+test('Cards ships a valid standalone PWA manifest, icons, service worker, and nginx rules', async () => {
+  const manifest = JSON.parse(await readFile(resolve(root, 'public/manifest.webmanifest'), 'utf8'));
+  assert.equal(manifest.display, 'standalone');
+  assert.equal(manifest.start_url, '/');
+  assert.equal(manifest.scope, '/');
+  assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 3);
+  for (const icon of manifest.icons) {
+    assert.equal(icon.type, 'image/png');
+    const rel = icon.src.replace(/^\//, '');
+    const bytes = await readFile(resolve(root, 'public', rel));
+    assert.deepEqual([...bytes.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47], icon.src);
+  }
+  const sw = await readFile(resolve(root, 'public/sw.js'), 'utf8');
+  assert.match(sw, /addEventListener\('fetch'/);
+
+  for (const page of ['public/index.html', 'public/user/index.html']) {
+    const html = await readFile(resolve(root, page), 'utf8');
+    assert.match(html, /<link rel="manifest" href="\/manifest\.webmanifest">/);
+    assert.match(html, /<link rel="apple-touch-icon" sizes="180x180" href="\/icons\/apple-touch-icon\.png">/);
+  }
+
+  const nginxConf = await readFile(resolve(root, 'deploy/nginx.conf'), 'utf8');
+  assert.match(nginxConf, /location = \/manifest\.webmanifest \{[\s\S]*?default_type application\/manifest\+json;[\s\S]*?Cache-Control "no-cache" always;/);
+  assert.match(nginxConf, /location = \/sw\.js \{[\s\S]*?Cache-Control "no-cache" always;/);
+});

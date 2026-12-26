@@ -50,3 +50,9 @@ import('/account-client.js').then(({ getSession, getSessionEpoch, paintAccount }
     paintAccount(event.detail);
   });
 });
+
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && window.isSecureContext) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+  });
+}

@@ -39,7 +39,8 @@ for (const target of Object.values(targets)) {
 const types = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',
-  '.ttf': 'font/ttf', '.txt': 'text/plain; charset=utf-8'
+  '.ttf': 'font/ttf', '.txt': 'text/plain; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8'
 };
 
 // Route game aliases before /api/ and before local game-page redirects.
