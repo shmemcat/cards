@@ -17,6 +17,7 @@ from cards_accounts.deletions import is_deleting
 
 from cards_accounts.account_sessions import (
     AccountSession,
+    clear_legacy_session_cookie,
     current_session,
     is_active_session_for_user,
     new_session,
@@ -590,4 +591,6 @@ def reset_password():
         return jsonify(error="This reset link is invalid or expired."), 400
     if not reset_password_with_token(token, password):
         return jsonify(error="This reset link is invalid or expired."), 400
-    return jsonify(message="Password updated. Sign in with your new password.")
+    return clear_legacy_session_cookie(
+        jsonify(message="Password updated. Sign in with your new password.")
+    )

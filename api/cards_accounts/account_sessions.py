@@ -61,29 +61,88 @@ def cookie_name():
     return "cards_session"
 
 
-def _read_session_cookie():
-    raw = request.cookies.get(cookie_name(), "")
-    if (
-        not raw
-        and not current_app.config.get("CARDS_COOKIE_NAME")
+LEGACY_HOST_COOKIE_NAME = "__Host-cards_session"
+
+
+def _legacy_host_cookie_enabled():
+    return bool(
+        not current_app.config.get("CARDS_COOKIE_NAME")
         and current_app.config["CARDS_COOKIE_SECURE"]
         and current_app.config.get("CARDS_COOKIE_DOMAIN")
-    ):
-        raw = request.cookies.get("__Host-cards_session", "")
-    return raw
+    )
 
 
-def current_session():
-    if "cards.session" in request.environ:
-        return request.environ["cards.session"]
-    request.environ["cards.session"] = None
-    if not current_app.config.get("CARDS_ACCOUNT_ENABLED"):
-        return None
-    raw = _read_session_cookie()
+def _legacy_cookie_present():
+    return _legacy_host_cookie_enabled() and LEGACY_HOST_COOKIE_NAME in request.cookies
+
+
+def _session_cookie_values():
+    primary = request.cookies.get(cookie_name(), "")
+    legacy = (
+        request.cookies.get(LEGACY_HOST_COOKIE_NAME, "")
+        if _legacy_host_cookie_enabled()
+        else ""
+    )
+    return primary, legacy
+
+
+def _presented_cookie_hashes():
+    primary, legacy = _session_cookie_values()
+    hashes = set()
+    for raw in (primary, legacy):
+        if raw and len(raw) <= 128:
+            hashes.add(fingerprint(raw))
+    return hashes
+
+
+def _delete_token_hashes(token_hashes, *, expunge_rows=()):
+    hashes = {token_hash for token_hash in token_hashes if token_hash}
+    for row in expunge_rows:
+        if row is not None and row in db.session:
+            db.session.expunge(row)
+    if not hashes:
+        return
+    try:
+        AccountSession.query.filter(
+            AccountSession.token_hash.in_(hashes)
+        ).delete(synchronize_session=False)
+        db.session.commit()
+    except (StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+
+
+def _delete_legacy_host_cookie(response):
+    response.delete_cookie(
+        LEGACY_HOST_COOKIE_NAME,
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="Lax",
+    )
+
+
+def clear_legacy_session_cookie(response):
+    if not _legacy_cookie_present():
+        return response
+    primary_raw, legacy_raw = _session_cookie_values()
+    if legacy_raw and len(legacy_raw) <= 128 and legacy_raw != primary_raw:
+        _delete_token_hashes((fingerprint(legacy_raw),))
+    _delete_legacy_host_cookie(response)
+    return response
+
+
+def _read_session_cookie():
+    resolved = request.environ.get("cards.session_raw")
+    if resolved:
+        return resolved
+    primary, legacy = _session_cookie_values()
+    return primary or legacy
+
+
+def _load_valid_session(raw, now):
     if not raw or len(raw) > 128:
         return None
     row = db.session.get(AccountSession, fingerprint(raw))
-    now = utcnow()
     if not row:
         return None
     user = db.session.get(User, row.user_id) if row.user_id else None
@@ -99,26 +158,87 @@ def current_session():
         )
     )
     if row.expires_at <= now or invalid_user:
-        token_hash = row.token_hash
-        if row in db.session:
-            db.session.expunge(row)
-        try:
-            AccountSession.query.filter_by(token_hash=token_hash).delete(
-                synchronize_session=False
-            )
-            db.session.commit()
-        except (StaleDataError, ObjectDeletedError):
-            db.session.rollback()
+        _delete_token_hashes((row.token_hash,), expunge_rows=(row,))
         return None
-    if row.last_seen_at < now - timedelta(minutes=1):
-        row.last_seen_at = now
-        try:
-            db.session.commit()
-        except (StaleDataError, ObjectDeletedError):
-            db.session.rollback()
-            return None
-    request.environ["cards.session"] = row
     return row
+
+
+def current_session():
+    if "cards.session" in request.environ:
+        return request.environ["cards.session"]
+    request.environ["cards.session"] = None
+    request.environ["cards.session_raw"] = None
+    request.environ["cards.session_source"] = None
+    request.environ["cards.session_superseded"] = ()
+    if not current_app.config.get("CARDS_ACCOUNT_ENABLED"):
+        return None
+
+    primary_raw, legacy_raw = _session_cookie_values()
+    if not primary_raw and not legacy_raw:
+        return None
+
+    now = utcnow()
+    primary_hash = (
+        fingerprint(primary_raw) if primary_raw and len(primary_raw) <= 128 else None
+    )
+    legacy_hash = (
+        fingerprint(legacy_raw) if legacy_raw and len(legacy_raw) <= 128 else None
+    )
+    primary_row = _load_valid_session(primary_raw, now)
+    primary_user_id = primary_row.user_id if primary_row is not None else None
+    same_token = bool(primary_hash and legacy_hash and primary_hash == legacy_hash)
+
+    chosen_row = None
+    chosen_raw = None
+    source = None
+    superseded = []
+
+    if primary_row is not None and primary_user_id is not None:
+        chosen_row = primary_row
+        chosen_raw = primary_raw
+        source = "primary"
+        if legacy_hash and not same_token:
+            superseded.append((legacy_hash, None))
+    else:
+        legacy_row = (
+            primary_row
+            if same_token
+            else _load_valid_session(legacy_raw, now)
+        )
+        legacy_user_id = legacy_row.user_id if legacy_row is not None else None
+        if legacy_row is not None and legacy_user_id is not None:
+            chosen_row = legacy_row
+            chosen_raw = legacy_raw
+            source = "legacy"
+            if primary_row is not None and primary_hash != legacy_hash:
+                superseded.append((primary_hash, primary_row))
+        elif primary_row is not None:
+            chosen_row = primary_row
+            chosen_raw = primary_raw
+            source = "primary"
+            if legacy_row is not None and legacy_hash != primary_hash:
+                superseded.append((legacy_hash, legacy_row))
+        elif legacy_row is not None:
+            chosen_row = legacy_row
+            chosen_raw = legacy_raw
+            source = "legacy"
+
+    if chosen_row is None:
+        return None
+
+    try:
+        if chosen_row.last_seen_at < now - timedelta(minutes=1):
+            chosen_row.last_seen_at = now
+            db.session.commit()
+    except (StaleDataError, ObjectDeletedError):
+        db.session.rollback()
+        return None
+
+    request.environ["cards.session"] = chosen_row
+    request.environ["cards.session_raw"] = chosen_raw
+    request.environ["cards.session_source"] = source
+    request.environ["cards.session_superseded"] = tuple(superseded)
+    return chosen_row
 
 
 def session_user():
@@ -198,17 +318,23 @@ def new_session(user=None):
     user_id = user.id if user else None
     credential_hash = fingerprint(user.password_hash) if user else None
     old = current_session()
-    old_token_hash = None
+    hashes_to_delete = _presented_cookie_hashes()
     if old is not None:
         identity = inspect(old).identity
-        old_token_hash = identity[0] if identity else None
+        if identity and identity[0]:
+            hashes_to_delete.add(identity[0])
         if old in db.session:
             db.session.expunge(old)
+    for sup_hash, sup_row in request.environ.get("cards.session_superseded", ()):
+        if sup_hash:
+            hashes_to_delete.add(sup_hash)
+        if sup_row is not None and sup_row in db.session:
+            db.session.expunge(sup_row)
     now = utcnow()
-    if old_token_hash:
-        AccountSession.query.filter_by(token_hash=old_token_hash).delete(
-            synchronize_session=False
-        )
+    if hashes_to_delete:
+        AccountSession.query.filter(
+            AccountSession.token_hash.in_(hashes_to_delete)
+        ).delete(synchronize_session=False)
     if _should_sweep_expired():
         AccountSession.query.filter(AccountSession.expires_at <= now).delete(
             synchronize_session=False
@@ -231,6 +357,10 @@ def new_session(user=None):
         db.session.rollback()
         if user_id is not None:
             raise
+        if hashes_to_delete:
+            AccountSession.query.filter(
+                AccountSession.token_hash.in_(hashes_to_delete)
+            ).delete(synchronize_session=False)
         db.session.add(row)
         db.session.commit()
     except IntegrityError:
@@ -238,6 +368,9 @@ def new_session(user=None):
         raise
     row._csrf_token = csrf_token
     request.environ["cards.session"] = row
+    request.environ["cards.session_raw"] = raw
+    request.environ["cards.session_source"] = "primary"
+    request.environ["cards.session_superseded"] = ()
     return row, raw
 
 
@@ -247,25 +380,36 @@ def session_response(rotate=False, user=None, user_data=None):
     if row is None and user is not None:
         # Caller holds the User row lock and handles commit-time races.
         row, raw = new_session(user)
-    legacy_cookie_present = bool(
-        not current_app.config.get("CARDS_COOKIE_NAME")
-        and current_app.config["CARDS_COOKIE_SECURE"]
-        and current_app.config.get("CARDS_COOKIE_DOMAIN")
-        and request.cookies.get("__Host-cards_session")
+    legacy_cookie_present = _legacy_cookie_present()
+    promote_legacy = (
+        row is not None
+        and raw is None
+        and request.environ.get("cards.session_source") == "legacy"
     )
-    promote_legacy = legacy_cookie_present and not request.cookies.get(cookie_name())
+    superseded = (
+        request.environ.get("cards.session_superseded", ())
+        if raw is None and not rotate
+        else ()
+    )
     try:
         if row is None:
             row, raw = new_session()
-        elif row.user_id and raw is None:
-            now = utcnow()
-            if row.expires_at < now + SIGNED_IN_SESSION_TTL - SESSION_REFRESH_INTERVAL:
-                row.expires_at = now + SIGNED_IN_SESSION_TTL
-                db.session.commit()
-                raw = _read_session_cookie()
+        elif raw is None:
+            if row.user_id:
+                now = utcnow()
+                if (
+                    row.expires_at
+                    < now + SIGNED_IN_SESSION_TTL - SESSION_REFRESH_INTERVAL
+                ):
+                    row.expires_at = now + SIGNED_IN_SESSION_TTL
+                    db.session.commit()
+                    raw = _read_session_cookie()
+                elif promote_legacy:
+                    raw = _read_session_cookie()
             elif promote_legacy:
                 raw = _read_session_cookie()
         user_id, csrf_token = row.user_id, row.csrf_token
+        active_token_hash = row.token_hash
     except (StaleDataError, ObjectDeletedError):
         db.session.rollback()
         request.environ["cards.session"] = None
@@ -273,6 +417,20 @@ def session_response(rotate=False, user=None, user_data=None):
         user_id = None
         user_data = None
         csrf_token = getattr(row, "_csrf_token", None) or row.csrf_token
+        active_token_hash = None
+        superseded = ()
+    if superseded:
+        superseded_hashes = [
+            sup_hash for sup_hash, _ in superseded if sup_hash and sup_hash != active_token_hash
+        ]
+        superseded_rows = [
+            sup_row
+            for sup_hash, sup_row in superseded
+            if sup_hash and sup_hash != active_token_hash and sup_row is not None
+        ]
+        if superseded_hashes:
+            _delete_token_hashes(superseded_hashes, expunge_rows=superseded_rows)
+        request.environ["cards.session_superseded"] = ()
     data = None
     if user_id:
         if user_data is not None:
@@ -306,14 +464,8 @@ def session_response(rotate=False, user=None, user_data=None):
         if domain:
             cookie_kwargs["domain"] = domain
         response.set_cookie(cookie_name(), raw, **cookie_kwargs)
-        if legacy_cookie_present:
-            response.delete_cookie(
-                "__Host-cards_session",
-                path="/",
-                secure=True,
-                httponly=True,
-                samesite="Lax",
-            )
+    if legacy_cookie_present:
+        _delete_legacy_host_cookie(response)
     response.headers["Cache-Control"] = "no-store"
     response.headers["Vary"] = "Cookie"
     return response

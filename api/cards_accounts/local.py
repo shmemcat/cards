@@ -108,6 +108,9 @@ class LocalAccounts:
 
     def refresh(self):
         request.environ.pop("cards.session", None)
+        request.environ.pop("cards.session_raw", None)
+        request.environ.pop("cards.session_source", None)
+        request.environ.pop("cards.session_superseded", None)
 
     def delete_account(self, user_id, password):
         from cards_accounts.deletions import delete_account
