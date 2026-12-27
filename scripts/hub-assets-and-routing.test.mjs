@@ -244,8 +244,8 @@ test('public/account.js delete dialog lists all games and password reset while s
   const src = await readFile(resolve(root, 'public/account.js'), 'utf8');
   assert.match(
     src,
-    /across Cards, Hearts, Euchre, Golf, Hand &amp; Foot, and Blackjack\./,
-    'Delete confirmation dialog should mention Golf, Hand & Foot, and Blackjack'
+    /across Cards, Hearts, Euchre, Golf, Hand &amp; Foot, Blackjack, and Score\./,
+    'Delete confirmation dialog should mention Golf, Hand & Foot, Blackjack, and Score'
   );
   await runResetPasswordWhileSignedIn({ failPostResetSession: false });
   await runResetPasswordWhileSignedIn({ failPostResetSession: true });
