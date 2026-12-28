@@ -988,3 +988,28 @@ test('Cards ships a valid standalone PWA manifest, icons, service worker, and ng
   assert.match(nginxConf, /location = \/manifest\.webmanifest \{[\s\S]*?default_type application\/manifest\+json;[\s\S]*?Cache-Control "no-cache" always;/);
   assert.match(nginxConf, /location = \/sw\.js \{[\s\S]*?Cache-Control "no-cache" always;/);
 });
+
+test('nginx game-frontend proxies preserve upstream Cache-Control without duplicating security headers', async () => {
+  const nginxConf = await readFile(resolve(root, 'deploy/nginx.conf'), 'utf8');
+
+  // The Cache-Control fallback map must live at http scope (before the first server block).
+  const firstServerIndex = nginxConf.indexOf('server {');
+  assert.ok(firstServerIndex > 0, 'Missing server block in deploy/nginx.conf');
+  const httpPreamble = nginxConf.slice(0, firstServerIndex);
+  assert.match(
+    httpPreamble,
+    /map \$upstream_http_cache_control \$cards_upstream_cache_control \{\s*'' 'no-cache';\s*default '';\s*\}/
+  );
+
+  for (const prefix of ['/hearts/', '/euchre/', '/golf/', '/hand-and-foot/', '/blackjack/']) {
+    const escaped = prefix.replace(/\//g, '\\/');
+    const block = nginxConf.match(new RegExp(`location \\^~ ${escaped} \\{[\\s\\S]*?\\n    \\}`))?.[0];
+    assert.ok(block, `Missing proxy location block for ${prefix}`);
+    assert.match(block, /proxy_hide_header X-Content-Type-Options;/, prefix);
+    assert.match(block, /proxy_hide_header Referrer-Policy;/, prefix);
+    assert.match(block, /add_header Cache-Control \$cards_upstream_cache_control always;/, prefix);
+    assert.match(block, /add_header X-Content-Type-Options nosniff always;/, prefix);
+    assert.match(block, /add_header Referrer-Policy strict-origin-when-cross-origin always;/, prefix);
+    assert.doesNotMatch(block, /add_header Cache-Control\s+["']?no-cache["']?/, prefix);
+  }
+});
