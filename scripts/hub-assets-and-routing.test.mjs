@@ -272,6 +272,9 @@ test('nginx configs preserve security headers across API, Socket.IO, static, and
     ['deploy/api-proxy.conf', apiProxy],
     ['deploy/socket-proxy.conf', socketProxy],
   ]) {
+    assert.match(content, /proxy_hide_header Cache-Control;/, name);
+    assert.match(content, /proxy_hide_header X-Content-Type-Options;/, name);
+    assert.match(content, /proxy_hide_header Referrer-Policy;/, name);
     assert.match(content, /add_header Cache-Control "no-store" always;/, name);
     assert.match(content, /add_header X-Content-Type-Options nosniff always;/, name);
     assert.match(
@@ -279,6 +282,14 @@ test('nginx configs preserve security headers across API, Socket.IO, static, and
       /add_header Referrer-Policy strict-origin-when-cross-origin always;/,
       name
     );
+    for (const header of ['Cache-Control', 'X-Content-Type-Options', 'Referrer-Policy']) {
+      const hideIdx = content.indexOf(`proxy_hide_header ${header};`);
+      const addIdx = content.indexOf(`add_header ${header} `);
+      assert.ok(
+        hideIdx !== -1 && addIdx !== -1 && hideIdx < addIdx,
+        `${name}: proxy_hide_header ${header} must precede add_header`
+      );
+    }
   }
 
   // Static asset location must re-declare security headers with `always`.
