@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer, request as httpRequest } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -1022,5 +1025,70 @@ test('nginx game-frontend proxies preserve upstream Cache-Control without duplic
     assert.match(block, /add_header X-Content-Type-Options nosniff always;/, prefix);
     assert.match(block, /add_header Referrer-Policy strict-origin-when-cross-origin always;/, prefix);
     assert.doesNotMatch(block, /add_header Cache-Control\s+["']?no-cache["']?/, prefix);
+  }
+});
+
+test('scripts/serve.mjs redirects /score and /score/... to SCORE_LOCAL_URL in local dev mode', async () => {
+  const probe = createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const port = probe.address().port;
+  await new Promise(resolveClose => probe.close(resolveClose));
+
+  const child = spawn(process.execPath, [resolve(root, 'scripts/serve.mjs')], {
+    cwd: root,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      NODE_ENV: 'development',
+      HOST: '127.0.0.1',
+      PORT: String(port),
+      SCORE_LOCAL_URL: 'http://localhost:4306/',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let logs = '';
+  const ready = new Promise((resolveReady, rejectReady) => {
+    const timer = setTimeout(() => rejectReady(new Error(`serve.mjs did not start:\n${logs}`)), 5000);
+    child.stdout.on('data', chunk => {
+      logs += chunk;
+      if (logs.includes('Cards preview:')) {
+        clearTimeout(timer);
+        resolveReady();
+      }
+    });
+    child.stderr.on('data', chunk => { logs += chunk; });
+    child.once('exit', code => {
+      clearTimeout(timer);
+      rejectReady(new Error(`serve.mjs exited early (${code}):\n${logs}`));
+    });
+  });
+
+  const get = path => new Promise((resolveReq, rejectReq) => {
+    const req = httpRequest(
+      { hostname: '127.0.0.1', port, path, method: 'GET', headers: { host: `localhost:${port}` } },
+      res => {
+        res.resume();
+        resolveReq({ status: res.statusCode, location: res.headers.location });
+      }
+    );
+    req.on('error', rejectReq);
+    req.end();
+  });
+
+  try {
+    await ready;
+    assert.deepEqual(await get('/score'), { status: 302, location: 'http://localhost:4306/' });
+    assert.deepEqual(await get('/score/'), { status: 302, location: 'http://localhost:4306/' });
+    assert.deepEqual(await get('/score/game/42?round=2'), {
+      status: 302,
+      location: 'http://localhost:4306/game/42?round=2',
+    });
+    assert.equal((await get('/scoreboard')).status, 404);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null && child.pid) {
+      child.kill();
+      await once(child, 'exit');
+    }
   }
 });

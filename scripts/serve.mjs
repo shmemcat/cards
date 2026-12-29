@@ -116,7 +116,7 @@ const server = createServer(async (req, res) => {
       res.writeHead(302, { Location: '/user/?' + query.toString(), 'Referrer-Policy': 'no-referrer' }).end();
       return;
     }
-    const game = /^\/(hearts|euchre|golf|hand-and-foot|blackjack)(?:\/(.*))?$/.exec(url.pathname);
+    const game = /^\/(hearts|euchre|golf|hand-and-foot|blackjack|score)(?:\/(.*))?$/.exec(url.pathname);
     if (localGames && game) {
       const destination = new URL(targets[game[1]]);
       destination.pathname = destination.pathname.replace(/\/?$/, '/') + (game[2] || '');
